@@ -10,9 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jjx.ai.llmobservability.observation.TelemetryTemplate;
 import com.jjx.ai.llmobservability.observation.propagation.ContextPropagator;
 import com.jjx.ai.llmobservability.observation.span.TelemetrySpan;
-import com.jjx.customer.platform.business.knowledge.KnowledgeRunner;
-import com.jjx.customer.platform.business.knowledge.RewritePolicy;
-import com.jjx.customer.platform.business.knowledge.rag.RagContextAssembler;
+import com.jjx.customer.platform.knowledge.rag.RagContextAssembler;
 import com.jjx.customer.platform.common.exception.ClientException;
 import com.jjx.customer.platform.config.properties.AgentProperties;
 import com.jjx.customer.platform.config.properties.ChatProperties;
@@ -70,7 +68,7 @@ import java.util.stream.Collectors;
 public class EvalRunner {
 
     private final TelemetryTemplate ragTelemetry;
-    private final KnowledgeRunner frameworkKnowledgeRunner;
+    private final EvalRetrievalExecutor evalRetrievalExecutor;
     private final AgentProperties agentProperties;
     private final ChatProperties chatProperties;
     private final ObjectMapper objectMapper;
@@ -203,8 +201,10 @@ public class EvalRunner {
                     workers, Thread.ofVirtual().name("eval-item-", 0).factory())) {
                 List<Future<?>> futures = new ArrayList<>(evalItemEntityList.size());
                 for (EvalItemEntity item : evalItemEntityList) {
-                    futures.add(executor.submit(() -> runItemWithOwnTrace(runCtx, item, params,
-                            doneCount, scoreAggregate, retrievedItemCount, expectedNameMap, docCollectionMap, semaphore)));
+                    // 包装 Runnable 传播调用方身份（CurrentUserHolder）与 MDC/OTel 到每个 eval-item-* 虚拟线程，
+                    // 确保私有测试集文档可见，且线程结束后自动清理 ThreadLocal
+                    futures.add(executor.submit(ContextPropagator.wrap(() -> runItemWithOwnTrace(runCtx, item, params,
+                            doneCount, scoreAggregate, retrievedItemCount, expectedNameMap, docCollectionMap, semaphore))));
                 }
                 for (Future<?> future : futures) {
                     try {
@@ -456,11 +456,6 @@ public class EvalRunner {
         long latencyMillis = 0;
         try {
             String question = item.getQuestion();
-            // 改写交给图内的 kb_rewrite 节点：rewrite 开关映射成改写策略随运行上下文注入。
-            // 先前这里自己算好 rewrittenQuery 塞进 SearchContext——图化之后那个字段已经
-            // 不参与检索（查询由节点产出），等于开关接在了一根断线上：开关怎么拨，
-            // 送进检索的查询都一模一样，于是"改写有没有用"永远测不出来。
-            RewritePolicy rewritePolicy = params.rewrite() ? RewritePolicy.FORCE : RewritePolicy.OFF;
             SearchContext searchContext = SearchContext.builder()
                     .query(question)
                     .topK(params.topK())
@@ -482,20 +477,14 @@ public class EvalRunner {
 
             long startTimeMillis = System.currentTimeMillis();
             List<RetrievedChunk> retrievedChunks;
-            // knowledge 轴走框架主线（Agent + Workflow，检索为 extension tool）；
-            // 其余范式（react_loop 等）仍走旧链，供对拍期对照。
-            // 全轴走框架主线：knowledge（确定性检索节点）/ react_loop（工具循环节点）
-            // forEval：改写按开关走，并把本轮钉死在知识检索上——分类器把题认成运维故障
-            // 就会被转走，这里拿到空 chunks 静默记 0 分，掉的是分类器的域覆盖不是检索质量
-            KnowledgeRunner.KnowledgeAnswer answer = frameworkKnowledgeRunner.retrieve(
-                    question, searchContext, params.effectiveParadigm(),
-                    KnowledgeRunner.RunContext.forEval(rewritePolicy));
-            if (answer.isRoutedElsewhere()) {
+            EvalRetrievalResult answer = evalRetrievalExecutor.execute(
+                    question, searchContext, params.effectiveParadigm(), params.rewrite());
+            if (answer.routedElsewhere()) {
                 log.warn("[Eval] run={} item={} 被路由到 {}（强制检索未生效），该题按 0 召回计",
                         runCtx.runId(), item.getId(), answer.routeTarget());
             }
             retrievedChunks = answer.chunks();
-            builder.agentTrace(toJson(answer.trace()));
+            builder.agentTrace(toJson(answer.agentTrace()));
             latencyMillis = System.currentTimeMillis() - startTimeMillis;
             builder.traceId(MDC.get("traceId"));
 

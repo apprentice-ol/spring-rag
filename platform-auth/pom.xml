@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent><groupId>com.jjx.customer</groupId><artifactId>customer-platform</artifactId><version>0.0.1-SNAPSHOT</version><relativePath>../pom.xml</relativePath></parent>
+    <artifactId>platform-auth</artifactId>
+    <name>platform-auth</name>
+    <description>鉴权域：用户 / 角色 / 权限、Spring Security 装配、JWT、路径权限、登录与系统管理接口</description>
+    <dependencies>
+        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-common</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+        <!-- Spring Security（2026-12-03 RBAC 改造）：只在 platform-auth 装配，能力域模块不得依赖 security，
+             business/eval/ingestion/prompt 只引 spring-security-core 用 @PreAuthorize 注解 -->
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-security</artifactId></dependency>
+        <dependency><groupId>com.baomidou</groupId><artifactId>mybatis-plus-spring-boot3-starter</artifactId><version>${mybatis-plus.version}</version></dependency>
+    </dependencies>
+</project>

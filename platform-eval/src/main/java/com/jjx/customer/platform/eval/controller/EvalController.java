@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 /**
  * 评测运行：触发 / 列表 / 状态轮询 / 指标明细。
@@ -24,6 +25,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/eval/runs")
 @RequiredArgsConstructor
+@PreAuthorize("hasAuthority('eval:run:execute')")
 public class EvalController {
 
     private final EvalService evalService;
@@ -41,12 +43,14 @@ public class EvalController {
      * 列运行（可按 datasetId / status 过滤）
      */
     @GetMapping
+    @PreAuthorize("hasAuthority('eval:run:list')")
     public List<EvalRunEntity> list(@RequestParam(required = false) Long datasetId,
                                     @RequestParam(required = false) String status) {
         return evalService.listRuns(datasetId, status);
     }
 
     @GetMapping("/{id}")
+    @PreAuthorize("hasAuthority('eval:run:list')")
     public EvalRunEntity get(@PathVariable Long id) {
         return evalService.getRun(id);
 
@@ -57,6 +61,7 @@ public class EvalController {
      * 低分筛选（metric + maxScore）在库内完成：只留主批次该指标 score < maxScore 的 item。
      */
     @GetMapping("/{id}/metrics")
+    @PreAuthorize("hasAuthority('eval:run:list')")
     public com.jjx.customer.platform.common.dto.PageResult<EvalMetricEntity> metrics(
             @PathVariable Long id,
             @RequestParam(defaultValue = "1") int page,
@@ -70,6 +75,7 @@ public class EvalController {
      * 删除运行（级联删指标明细）
      */
     @DeleteMapping("/{id}")
+    @PreAuthorize("hasAuthority('eval:run:delete')")
     public Map<String, Object> delete(@PathVariable Long id) {
         evalService.deleteRun(id);
         return Map.of("id", id, "status", "DELETED");

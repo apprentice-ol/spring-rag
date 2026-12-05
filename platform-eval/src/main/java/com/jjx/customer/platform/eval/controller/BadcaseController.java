@@ -21,6 +21,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 /**
  * bad case 归集（聊天页点踩 / 管理页归因与转正）。
@@ -31,12 +32,14 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/eval/badcases")
 @RequiredArgsConstructor
+@PreAuthorize("hasAuthority('eval:badcase:manage')")
 public class BadcaseController {
 
     private final BadcaseService badcaseService;
 
-    /** 归集（幂等 by messageId：重复点踩=更新原因/备注）。 */
+    /** 归集（幂等 by messageId：重复点踩=更新原因/备注）；普通用户点踩走 chat:feedback:submit */
     @PostMapping
+    @PreAuthorize("hasAnyAuthority('chat:feedback:submit','eval:badcase:manage')")
     public BadcaseView collect(@RequestBody CollectRequest request) {
         return badcaseService.collect(new BadcaseCollectRequest(
                 request.getMessageId(), request.getReason(), request.getNote(),
@@ -52,6 +55,7 @@ public class BadcaseController {
 
     /** 列表（管理页）：来源/领域/状态/关键词筛选 + 分页。 */
     @GetMapping
+    @PreAuthorize("hasAuthority('eval:badcase:list')")
     public PageResult<BadcaseView> list(@RequestParam(required = false) String origin,
                                         @RequestParam(required = false) String domain,
                                         @RequestParam(required = false) String status,
@@ -63,24 +67,28 @@ public class BadcaseController {
 
     /** 分布统计（领域 × 环节），针对性优化的依据。 */
     @GetMapping("/stats")
+    @PreAuthorize("hasAuthority('eval:badcase:list')")
     public BadcaseStats stats() {
         return badcaseService.stats();
     }
 
     /** 领域字典（配置下发，允许字典外自由值）。 */
     @GetMapping("/domains")
+    @PreAuthorize("hasAuthority('eval:badcase:list')")
     public List<String> domains() {
         return badcaseService.domains();
     }
 
     /** 批量查已反馈标记（历史消息回填：messageId → badcase 条目 id）。 */
     @GetMapping("/feedback-flags")
+    @PreAuthorize("hasAnyAuthority('chat:feedback:submit','eval:badcase:list')")
     public Map<Long, Long> feedbackFlags(@RequestParam List<Long> messageIds) {
         return badcaseService.feedbackFlags(messageIds);
     }
 
     /** 详情（含证据快照与归因结论）。 */
     @GetMapping("/{id}")
+    @PreAuthorize("hasAuthority('eval:badcase:list')")
     public BadcaseView get(@PathVariable Long id) {
         return badcaseService.get(id);
     }

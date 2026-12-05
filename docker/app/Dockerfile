@@ -19,4 +19,7 @@ COPY platform-bootstrap/target/lib/ /app/lib/
 COPY platform-bootstrap/target/platform-bootstrap-0.0.1-SNAPSHOT.jar /app/app.jar
 ENV JAVA_OPTS="-Xms256m -Xmx768m -XX:MaxMetaspaceSize=256m -XX:+UseG1GC"
 EXPOSE 9081
+# 显式声明停机信号（docker stop 默认即 SIGTERM，这里自文档化）：配合应用内 graceful shutdown，
+# 先 drain 在途请求（SSE 由 StreamShutdownDrain 收尾落库）再退进程；容器等待时长由 compose stop_grace_period 控制
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["sh","-c","java $JAVA_OPTS -cp \"/app/app.jar:/app/lib/*\" com.jjx.customer.platform.PlatformApplication"]

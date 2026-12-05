@@ -19,6 +19,7 @@ import com.jjx.customer.platform.business.ops.OpsPrompts;
 import com.jjx.customer.platform.business.workflow.common.ActExecutor;
 import com.jjx.customer.platform.business.ops.node.ReplanExecutor;
 import com.jjx.customer.platform.business.ops.tool.OpsSchemaResolver;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -131,16 +132,26 @@ public final class ToolLoopStageModule implements StageModule {
     @Override
     public void wireRuntime(EngineBuilder engineBuilder, SharedDeps deps) {
         // Prompt 协议块：工具行一律由工具 schema 渲染，参数名不手写（手写会与契约漂移）
-        List<String> toolLines = stage.tools().stream()
-                .map(toolId -> {
-                    String line = deps.schemaText().get(toolId);
-                    if (line == null || line.isBlank()) {
-                        throw new IllegalStateException("工具 schema 描述缺失: " + toolId
-                                + "（AgentEngineConfiguration 的 schemaText 必须覆盖阶段声明的全部工具）");
-                    }
-                    return line;
-                })
-                .toList();
+        Set<String> allowedTools = new LinkedHashSet<>(stage.toolIds());
+        List<String> toolLines = new ArrayList<>();
+        for (String toolId : stage.tools()) {
+            String line = deps.schemaText().get(toolId);
+            if (line == null || line.isBlank()) {
+                throw new IllegalStateException("工具 schema 描述缺失: " + toolId
+                        + "（AgentEngineConfiguration 的 schemaText 必须覆盖阶段声明的全部工具）");
+            }
+            toolLines.add(line);
+        }
+        // 可选工具（如 oo_*）：schemaText 已注册才进协议块与白名单；query-enabled=false
+        // 时未注册，静默缺席——LLM 看不到也调不到，但不阻断启动
+        for (String toolId : stage.optionalTools()) {
+            String line = deps.schemaText().get(toolId);
+            if (line == null || line.isBlank()) {
+                continue;
+            }
+            toolLines.add(line);
+            allowedTools.add(toolId);
+        }
         // think 模板正文：Prompt 资产（绑定包覆盖优先，classpath 基线兜底）；正文缺失 = 资产文件被删，快速失败
         String body = deps.promptBody().apply(stage.promptAssetId());
         if (body == null || body.isBlank()) {
@@ -150,7 +161,7 @@ public final class ToolLoopStageModule implements StageModule {
         deps.promptRegister().accept(stage.promptAssetId(),
                 OpsPrompts.compose(body, toolLines, "scratchpad"));
         engineBuilder.nodeExecutor(stage.actExecutorName(),
-                        new ActExecutor(stage.prefix(), stage.title(), stage.toolIds(),
+                        new ActExecutor(stage.prefix(), stage.title(), allowedTools,
                                 deps.sharedRegistry(), deps.toolExecutor(), deps.mapper(),
                                 deps.maxLlmCalls(), OpsSlotCatalog.askableNames(),
                                 stage.outputGate()

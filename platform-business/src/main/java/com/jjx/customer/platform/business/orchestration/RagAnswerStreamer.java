@@ -1,10 +1,9 @@
 package com.jjx.customer.platform.business.orchestration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.jjx.ai.llmobservability.observation.TelemetryTemplate;
 import com.jjx.ai.llmobservability.observation.logging.TelemetryLogger;
-import com.jjx.customer.platform.business.knowledge.rag.RagContextAssembler;
-import com.jjx.customer.platform.business.runtime.DegradeGuard;
+import com.jjx.customer.platform.cache.DegradeGuard;
+import com.jjx.customer.platform.knowledge.rag.RagContextAssembler;
 import com.jjx.customer.platform.business.trace.model.TraceView;
 import com.jjx.customer.platform.delivery.DeliveryPort;
 import com.jjx.customer.platform.delivery.DeliveryPortFactory;
@@ -13,7 +12,6 @@ import com.jjx.customer.platform.knowledge.retrieval.RetrievedChunk;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -57,12 +55,14 @@ public class RagAnswerStreamer<S> {
      *                   不构成事实来源——事实仍只来自本次检索资料（见 rag-answer-kb 的「对话历史的使用边界」）
      * @param cacheable  本轮答案是否可跨会话复用（带历史时 false，见
      *                   {@link AnswerCacheCoordinator#storeAnswer}）
+     * @param scopeKey   请求线程解析的可见范围指纹：确保异步落库虚拟线程写入与当前请求一致。
+     *                   必须显式传参，不设默认 "all"——静默兜底成全量可见会让答案缓存跨用户串 scope
      */
     public void streamRagResponse(String question, String conversationId,
                                   List<RetrievedChunk> chunks, S sink, long t0,
                                   String paradigm, TraceView trace, String otelTraceId,
                                   String answerCacheKey, String normalizedQuestion,
-                                  String history, boolean cacheable) {
+                                  String history, boolean cacheable, String scopeKey) {
         // 降级闸：Redis 断路器 OPEN 期间收紧 LLM 流式并发（缓存命中/重放路径不经过此处，天然不受限）
         DegradeGuard.Lease lease = degradeGate.tryAcquire(conversationId, sink, otelTraceId);
         if (lease == null) {
@@ -126,7 +126,8 @@ public class RagAnswerStreamer<S> {
                                             log.info("========== [对话编排] 完成 ========== 会话ID={}, 耗时={}ms",
                                                     conversationId, System.currentTimeMillis() - t0);
                                             answerCacheCoordinator.storeAnswer(answerCacheKey, answer,
-                                                    citationsJson, paradigm, normalizedQuestion, msgId, cacheable);
+                                                    citationsJson, paradigm, normalizedQuestion, msgId,
+                                                    cacheable, scopeKey);
                                             return msgId;
                                         },
                                         chatPersistExecutor)

@@ -16,4 +16,14 @@ public interface IngestionService {
      */
     IngestionResult ingest(byte[] bytes, String filename, String mimeType,
                            Long collectionId, Boolean plainText, String docId);
+
+    /**
+     * 入库一份文档（带可见范围与属主；旧 6 参重载的完整形态）。
+     *
+     * @param visibility  可见范围（PUBLIC / PRIVATE，可空默认 PUBLIC）；文档归集合时以集合口径为准
+     * @param ownerUserId 属主用户 id（可空，空则取当前登录用户，再空兜底 local-admin）
+     */
+    IngestionResult ingest(byte[] bytes, String filename, String mimeType,
+                           Long collectionId, Boolean plainText, String docId,
+                           String visibility, String ownerUserId);
 }

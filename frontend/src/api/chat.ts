@@ -1,3 +1,5 @@
+import { buildAuthHeaders, triggerUnauthorized } from './client'
+
 export interface ConversationItem {
   id: number
   conversationId: string
@@ -242,9 +244,13 @@ export async function streamChat(
   }
   const resp = await fetch(`/api/rag/chat/stream?${params}`, {
     method: 'POST',
-    headers: { Accept: 'text/event-stream' },
+    headers: buildAuthHeaders({ Accept: 'text/event-stream' }),
     signal,
   })
+  if (resp.status === 401) {
+    triggerUnauthorized()
+    throw new Error('stream failed: 401')
+  }
   if (!resp.ok || !resp.body) {
     throw new Error(`stream failed: ${resp.status}`)
   }

@@ -27,6 +27,10 @@ logs/
 .env
 .env.*
 !.env.example
+# Vben 前端的应用配置（标题、接口地址、路由模式）属于源码，不是密钥文件，要入库
+!frontend-vben/apps/web-antd/.env
+!frontend-vben/apps/web-antd/.env.development
+!frontend-vben/apps/web-antd/.env.production
 application-local.yaml
 application-prod.yaml
 
@@ -73,3 +77,7 @@ dist/
 
 # 会话临时产物（构建日志/调试脚本/快照等中间态，不入库）
 .claude/tmp/
+
+# ===== ZCode 工作区配置（2026-12-01）=====
+# 工作区级 MCP 配置含访问令牌——不入库
+.zcode/

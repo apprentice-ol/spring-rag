@@ -2,8 +2,8 @@
 # 本地构建产物（lib 外置部署模式）：
 #   1. 前端 dist → jar 的 static
 #   2. mvn package → app.jar（**全部业务代码 + 前端**，约 3MB）+ lib/（仅第三方依赖）
-#      platform-bootstrap/pom.xml 用 maven-shade-plugin 把 14 个项目模块（com.jjx.customer）
-#      合并进 app.jar，并把它们排除出 lib/ → **部署只需传这一个 jar**。
+#      platform-bootstrap/pom.xml 用 maven-shade-plugin 把 com.jjx.customer 下的项目模块
+#      合并进 app.jar，并把项目模块排除出 lib/ → **部署只需传这一个 jar**。
 #      （2026-09-20 之前是「薄 jar + lib 里的模块 jar」，只传薄 jar 等于没更新业务代码，已修）
 #   3. 产物就位（唯一位置，不再向根目录另存副本）
 # 产物位置（Dockerfile COPY 源 / 服务器上传源）：
@@ -22,14 +22,18 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 cd "$PROJECT_DIR"
 
-echo "=== [1/3] 前端构建（npm run build）==="
-cd frontend && npm run build && cd ..
+echo "=== [1/3] 前端构建（frontend-vben：pnpm build）==="
+if ! command -v pnpm >/dev/null 2>&1; then
+  echo "❌ 未找到 pnpm（frontend-vben 用 pnpm 构建）。请先安装：npm install -g pnpm 或 corepack enable" >&2
+  exit 1
+fi
+cd frontend-vben && pnpm build && cd ..
 
 echo "=== [2/3] dist 复制到 jar 的 static（Spring Boot 打进 jar）==="
 STATIC="platform-bootstrap/src/main/resources/static"
 rm -rf "$STATIC"
 mkdir -p "$STATIC"
-cp -r frontend/dist/* "$STATIC/"
+cp -r frontend-vben/apps/web-antd/dist/* "$STATIC/"
 
 echo "=== [3/3] 后端打包（mvn package：瘦 jar + 依赖到 target/）==="
 mvn -B clean package -DskipTests -pl platform-bootstrap -am
@@ -58,7 +62,7 @@ if [[ "$PACKAGE" == "1" ]]; then
   echo "  启动: tar xzf 包 && cp .env.example .env（填值）&& docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --build --wait"
 else
   echo "部署："
-  echo "  本地  docker compose --project-directory . -f docker/docker-compose.yml -f docker/docker-compose.override.yml up -d --build"
+  echo "  本地  docker compose --project-name 20_springai-rag --project-directory . -f docker/docker-compose.yml --env-file .env up -d --build --no-deps app"
   echo "  服务器 scp platform-bootstrap/target/$JAR root@<SERVER_IP>:/srv/www/<项目名>/platform-bootstrap/target/ && docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --build app"
   echo "  ⚠ 漏掉 --build 会复用旧镜像，跑的是旧 jar"
   echo "  详见 docker/README.md"

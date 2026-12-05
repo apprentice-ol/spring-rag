@@ -111,18 +111,41 @@ public final class OpsSlotCatalog {
     public static final Set<String> STALE_ON_TARGET_SHIFT = Set.of(
             INTERFACE, TRACE_ID, ERROR, PAYLOAD, RESPONSE);
 
+    /**
+     * 新目标另开新任务时沿用的条件槽（{@code environment / time / symptoms}——
+     * "在什么条件下查"，与排查目标无关）；与 {@link #STALE_ON_TARGET_SHIFT} 互补，
+     * 新增"条件语义"的目录槽时两处同步。
+     */
+    public static final List<String> CARRIED_ON_NEW_TASK = List.of(ENVIRONMENT, TIME, SYMPTOMS);
+
     /** 接口路径（新目标强信号的确定性判据之一，不耗模型）。 */
     private static final java.util.regex.Pattern API_PATH =
             java.util.regex.Pattern.compile("/[A-Za-z][\\w-]*(?:/[\\w.{}-]+)+");
 
     /**
-     * 本轮消息是否把排查目标切到了别处（换 traceId / 换接口路径）。
+     * 唯一性标识的通用形态（新目标强信号的另一判据）：长度 6-64，仅含字母/数字/下划线/连字符，
+     * <b>且同时含字母与数字</b>——这个统计特征把"标识"与自然语言、日期时间、纯数字区分开：
+     * {@code ORD96d853f0} ✓、{@code 8bf3a9a7…}（hex）✓、{@code 2026-09-20} ✗（无字母）、
+     * {@code 00412345} ✗（无字母——纯数字与日期无法可靠区分，宁可漏不可误）、
+     * {@code orderNo} / {@code prod} ✗（无数字）。
      *
-     * <p><b>判据是确定性的</b>：消息里出现与任务已确立值<b>不同</b>的 traceId 或接口路径。
-     * 同接口追问、补槽、异议、空消息都不触发——它们仍在原目标上。</p>
+     * <p><b>为什么不能只认 traceId 的 hex 形态</b>：真实排障里用户手上更常见的是业务键
+     * （orderNo/requestId）。2026-10-14 实测：同一对话中用两个 orderNo 排查两个独立问题时，
+     * 业务键不在判据里 → 第二个问题被归成第一个任务的"追问"，槽位与主张互相污染。</p>
+     */
+    private static final java.util.regex.Pattern IDENTIFIER_TOKEN =
+            java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{5,63}");
+
+    /**
+     * 本轮消息是否把排查目标切到了别处（换唯一性标识 / 换接口路径）。
      *
-     * <p>本判据有两个消费方，共用同一份实现以免漂移：{@code ResumeCoordinator}
-     * （新目标交回意图分类）与 {@code OpsRunner}（清掉 {@link #STALE_ON_TARGET_SHIFT}）。</p>
+     * <p><b>判据是确定性的</b>：消息里出现与任务已确立值<b>不同</b>的唯一性标识
+     * （traceId 与业务键统一为同一类"标识"）或接口路径。同目标追问、补槽、异议、
+     * 空消息都不触发——它们仍在原目标上。</p>
+     *
+     * <p>本判据有三个消费方，共用同一份实现以免漂移：{@code ResumeCoordinator}
+     * （新目标交回意图分类）、{@code OpsRunner}（已收尾任务收到新目标 → 另开新任务；
+     * 未收尾时清掉 {@link #STALE_ON_TARGET_SHIFT}）。</p>
      *
      * @param slots    任务已确立的槽位（可为 null/空）
      * @param question 本轮用户消息
@@ -133,10 +156,14 @@ public final class OpsSlotCatalog {
             return false;
         }
         String taskTrace = slots == null ? null : slots.get(TRACE_ID);
-        String askedTrace = com.jjx.customer.platform.common.util.TraceIdExtractor.extract(question);
-        if (askedTrace != null && taskTrace != null && !taskTrace.isBlank()
-                && !askedTrace.equals(taskTrace)) {
-            return true;
+        if (taskTrace != null && !taskTrace.isBlank()) {
+            java.util.regex.Matcher tokens = IDENTIFIER_TOKEN.matcher(question);
+            while (tokens.find()) {
+                String token = tokens.group();
+                if (looksLikeIdentifier(token) && !token.equalsIgnoreCase(taskTrace)) {
+                    return true;
+                }
+            }
         }
         String taskInterface = slots == null ? null : slots.get(INTERFACE);
         if (taskInterface != null && !taskInterface.isBlank()) {
@@ -148,6 +175,44 @@ public final class OpsSlotCatalog {
             }
         }
         return false;
+    }
+
+    /** @return token 是否"像唯一性标识"（同时含字母与数字——见 {@link #IDENTIFIER_TOKEN}）。 */
+    private static boolean looksLikeIdentifier(String token) {
+        boolean hasLetter = false;
+        boolean hasDigit = false;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (Character.isLetter(c)) {
+                hasLetter = true;
+            } else if (Character.isDigit(c)) {
+                hasDigit = true;
+            }
+            if (hasLetter && hasDigit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 新目标另开新任务时要沿用的条件槽子集（{@link #CARRIED_ON_NEW_TASK} 中旧任务有值的部分）。
+     *
+     * @param taskSlots 旧任务槽投影（可 null）
+     * @return 可沿用的槽（空 map = 无）
+     */
+    public static Map<String, String> carryOverSlots(Map<String, String> taskSlots) {
+        if (taskSlots == null || taskSlots.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> carry = new java.util.LinkedHashMap<>();
+        for (String slot : CARRIED_ON_NEW_TASK) {
+            String value = taskSlots.get(slot);
+            if (value != null && !value.isBlank()) {
+                carry.put(slot, value);
+            }
+        }
+        return carry;
     }
 
     private OpsSlotCatalog() {

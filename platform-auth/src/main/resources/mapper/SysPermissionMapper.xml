@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.jjx.customer.platform.auth.mapper.SysPermissionMapper">
+
+    <!--
+      按用户查询权限点：用户角色 -> 角色权限 -> 权限点。
+      已停用角色（r.status != 1）与停用权限点（p.status != 1）一并失效；按 sort、id 排序。
+    -->
+    <select id="selectByUserId" resultType="com.jjx.customer.platform.auth.model.entity.SysPermission">
+        SELECT DISTINCT p.*
+        FROM sys_permission p
+                 JOIN sys_role_permission rp ON rp.permission_id = p.id
+                 JOIN sys_user_role ur ON ur.role_id = rp.role_id
+                 JOIN sys_role r ON r.id = ur.role_id AND r.status = 1
+        WHERE ur.user_id = #{userId}
+          AND p.status = 1
+        ORDER BY p.sort, p.id
+    </select>
+</mapper>

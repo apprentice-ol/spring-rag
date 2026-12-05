@@ -8,6 +8,10 @@
 # ===== 前端依赖与构建产物（dist 已打进 jar 的 static，无需进 context） =====
 frontend/node_modules/
 frontend/dist/
+# 现役前端 frontend-vben/（pnpm monorepo）：node_modules 1GB+，不排除的话每次 docker build 都会白传
+frontend-vben/node_modules/
+frontend-vben/.turbo/
+frontend-vben/apps/web-antd/dist/
 
 # ===== 部署快照 / 大文件（容器构建用不到，别打进 context） =====
 *.tar
@@ -20,6 +24,10 @@ app.jar
 .git/
 .idea/
 .claude/
+# 真实配置（含密钥）与运行时数据（备份、下载缓存会越积越大）：绝不进构建上下文
+.env
+.env.*
+data/
 
 # ===== 系统垃圾 / 日志 / 临时 =====
 __pycache__/

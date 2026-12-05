@@ -76,5 +76,37 @@
             <artifactId>spring-ai-model</artifactId>
             <optional>true</optional>
         </dependency>
+        <!-- 只为按 context 类型识别 ChatClient / Advisor 外层观测（SpringAiSpanShapeTracingHandler）；
+             版本由 spring-ai-bom 管理，宿主不带 ChatClient 时相关 bean 整组不装配 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-client-chat</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- Spring AI 调用链的 span 形态要接在 Boot 的 tracing handler 上（继承默认实现、读 TracingContext）；
+             版本由 spring-boot-dependencies 管理，宿主没有 micrometer-tracing 时相关 bean 不装配 -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-actuator-autoconfigure</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okhttp3</groupId>
+            <artifactId>okhttp</artifactId>
+            <version>${okhttp.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
+            <optional>true</optional>
+        </dependency>
     </dependencies>
 </project>

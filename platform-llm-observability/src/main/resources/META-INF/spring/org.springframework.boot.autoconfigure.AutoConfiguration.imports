@@ -3,3 +3,7 @@ com.jjx.ai.llmobservability.autoconfigure.SpanProcessorAutoConfiguration
 com.jjx.ai.llmobservability.autoconfigure.springai.SpringAiTelemetryAutoConfiguration
 com.jjx.ai.llmobservability.autoconfigure.OpenTelemetryLogbackAppenderAutoConfiguration
 com.jjx.ai.llmobservability.autoconfigure.TelemetryFilterLogbackAutoConfiguration
+com.jjx.ai.llmobservability.backends.TelemetryBackendsAutoConfiguration
+com.jjx.ai.llmobservability.backends.openobserve.OpenObserveOtlpAutoConfiguration
+com.jjx.ai.llmobservability.backends.openobserve.mcp.OpenObserveMcpAutoConfiguration
+com.jjx.ai.llmobservability.backends.langfuse.LangfuseOtlpAutoConfiguration

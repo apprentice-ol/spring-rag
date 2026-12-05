@@ -1,5 +1,6 @@
 package com.jjx.customer.platform.knowledge.retrieval;
 
+import com.jjx.customer.platform.document.AccessScope;
 import java.util.Map;
 import java.util.Set;
 import lombok.AllArgsConstructor;
@@ -26,7 +27,7 @@ public class SearchContext {
     /** 改写/归一化后的问题 */
     private String rewrittenQuery;
 
-    /** 每条通道召回条数 */
+    /** 最终返回条数的硬上限（≤0 = 不限制）：检索引擎入口会先收口 budget.contextTopK，出口再按它截断 */
     private int topK;
 
     /** 相似度阈值（0~1），低于此分数不召回 */
@@ -42,6 +43,9 @@ public class SearchContext {
     /** 检索范围限定：期望文档 doc_id 白名单（eval per-question 模式用）。
      *  非空时三通道仅检索 metadata.doc_id 命中的 chunk；null/空=不按文档限定。 */
     private Set<String> restrictedDocIds;
+
+    /** 当前用户文档可见范围（null 表示尚未解析，由检索引擎入口按当前登录身份补齐） */
+    private AccessScope accessScope;
 
     /** 扩展元数据（意图信息、过滤条件、会话上下文等） */
     private Map<String, Object> metadata;

@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
+import { message } from 'ant-design-vue'
 import { DeploymentUnitOutlined, NodeIndexOutlined, FileSearchOutlined, CopyOutlined } from '@ant-design/icons-vue'
-import { getObserveLinks, type ObserveLinks } from '../api/eval'
+import { getObserveLinks, getObserveCredentials, type ObserveLinks, type ObserveCredentials } from '../api/eval'
 import { copyWithToast } from '../composables/useClipboard'
 
 /**
  * 链路追踪：跳转 OpenObserve 查看 RAG 全链路 trace / 日志。
- * 跳转链接 + 只读账号均由后端 /observe/links 返回（地址随 openobserve.web-url 配置，前端不维护）。
+ * 链接（/observe/links）与账号（/observe/credentials）分开拉取：账号接口需要
+ * observe:credentials 权限，无权限时后端 403，账号卡降级为只读提示，不影响链接跳转。
  */
 const links = ref<ObserveLinks | null>(null)
 const loading = ref(true)
 const loadError = ref(false)
+const creds = ref<ObserveCredentials | null>(null)
+const credsDenied = ref(false)
+const credsLoading = ref(true)
 const pwdVisible = ref(false)
 
 onMounted(async () => {
@@ -21,7 +26,32 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
+  try {
+    creds.value = await getObserveCredentials()
+  } catch (e: unknown) {
+    if ((e as CredsErrResp)?.response?.status === 403) {
+      credsDenied.value = true
+    } else {
+      message.error('OpenObserve 账号加载失败')
+    }
+  } finally {
+    credsLoading.value = false
+  }
 })
+
+const pwdDisplay = computed(() => {
+  if (!creds.value) return ''
+  if (!pwdVisible.value) return '•••••••••'
+  return creds.value.password
+})
+const pwdToggleText = computed(() => {
+  if (pwdVisible.value) return '隐藏'
+  return '显示'
+})
+
+interface CredsErrResp {
+  response?: { status?: number }
+}
 </script>
 
 <template>
@@ -71,31 +101,35 @@ onMounted(async () => {
         </div>
       </div>
 
-      <!-- 只读账号卡 -->
+      <!-- 只读账号卡（单独拉取 /observe/credentials；无权限时降级为只读提示） -->
       <div class="table-card">
         <div class="table-toolbar"><span class="card-title">OpenObserve 查看账号</span></div>
-        <div class="acct-body">
+        <div v-if="credsLoading" class="acct-body acct-state"><a-spin size="small" /></div>
+        <div v-else-if="credsDenied" class="acct-body">
+          <a-alert type="info" show-icon message="当前账号没有查看 OpenObserve 账号的权限，请联系管理员" />
+        </div>
+        <div v-else-if="creds" class="acct-body">
           <div class="acct-row">
             <span class="acct-label">组织</span>
-            <code>{{ links.org }}</code>
+            <code>{{ creds.org }}</code>
           </div>
           <div class="acct-row">
             <span class="acct-label">账号</span>
-            <code>{{ links.email }}</code>
-            <a-button type="text" size="small" class="copy-btn" @click="copyWithToast(links.email, '账号')">
+            <code>{{ creds.email }}</code>
+            <a-button type="text" size="small" class="copy-btn" @click="copyWithToast(creds.email, '账号')">
               <template #icon><CopyOutlined /></template>
             </a-button>
           </div>
           <div class="acct-row">
             <span class="acct-label">密码</span>
-            <code>{{ pwdVisible ? links.password : '•••••••••' }}</code>
-            <a-button type="link" size="small" @click="pwdVisible = !pwdVisible">{{ pwdVisible ? '隐藏' : '显示' }}</a-button>
-            <a-button type="text" size="small" class="copy-btn" :disabled="!pwdVisible" title="先点「显示」再复制" @click="copyWithToast(links.password, '密码')">
+            <code>{{ pwdDisplay }}</code>
+            <a-button type="link" size="small" @click="pwdVisible = !pwdVisible">{{ pwdToggleText }}</a-button>
+            <a-button type="text" size="small" class="copy-btn" :disabled="!pwdVisible" title="先点「显示」再复制" @click="copyWithToast(creds.password, '密码')">
               <template #icon><CopyOutlined /></template>
             </a-button>
           </div>
           <div class="acct-hint">
-            点击上方卡片在新标签页打开 OpenObserve，首次需用此账号登录（组织选 <code>{{ links.org }}</code>）。
+            打开 OpenObserve 后需要用这里的账号登录（组织选 <code>{{ creds.org }}</code>）。
             <br />注：OO 社区版无只读角色，此账号为 OO 全权账号，仅供查看共享。
           </div>
         </div>
@@ -193,6 +227,10 @@ a.entry-tile {
 /* 账号卡内容 */
 .acct-body {
   padding: 12px 20px 16px;
+}
+.acct-state {
+  text-align: center;
+  padding: 20px 20px;
 }
 .acct-row {
   display: flex;

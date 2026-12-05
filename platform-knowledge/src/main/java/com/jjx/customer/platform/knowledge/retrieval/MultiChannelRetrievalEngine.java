@@ -1,5 +1,7 @@
 package com.jjx.customer.platform.knowledge.retrieval;
 
+import com.jjx.customer.platform.document.AccessScope;
+import com.jjx.customer.platform.document.DocumentAccessResolver;
 import com.jjx.customer.platform.knowledge.postprocessor.SearchResultPostProcessor;
 import com.jjx.customer.platform.common.util.TextPreviews;
 import com.jjx.customer.platform.config.properties.ChatProperties;
@@ -17,9 +19,9 @@ import java.util.stream.Collectors;
 import io.micrometer.common.KeyValue;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import com.jjx.ai.llmobservability.observation.annotation.TelemetryStep;
 import jakarta.annotation.PostConstruct;
@@ -41,7 +43,6 @@ import jakarta.annotation.PostConstruct;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class MultiChannelRetrievalEngine implements RetrievalEngine {
 
     private final List<SearchChannel> channels;
@@ -50,6 +51,31 @@ public class MultiChannelRetrievalEngine implements RetrievalEngine {
     private final Executor ragContextExecutor;
     /** 软依赖：无 actuator/追踪装配时缺席，通道名册随之静默跳过 */
     private final ObjectProvider<ObservationRegistry> observationRegistryProvider;
+    /** 软依赖：无文档可见范围实现（如纯脚手架模式）时按全可见处理 */
+    private final ObjectProvider<DocumentAccessResolver> accessResolverProvider;
+
+    public MultiChannelRetrievalEngine(List<SearchChannel> channels,
+                                       List<SearchResultPostProcessor> postProcessors,
+                                       ChatProperties chatProperties,
+                                       Executor ragContextExecutor,
+                                       ObjectProvider<ObservationRegistry> observationRegistryProvider) {
+        this(channels, postProcessors, chatProperties, ragContextExecutor, observationRegistryProvider, null);
+    }
+
+    @Autowired
+    public MultiChannelRetrievalEngine(List<SearchChannel> channels,
+                                       List<SearchResultPostProcessor> postProcessors,
+                                       ChatProperties chatProperties,
+                                       Executor ragContextExecutor,
+                                       ObjectProvider<ObservationRegistry> observationRegistryProvider,
+                                       ObjectProvider<DocumentAccessResolver> accessResolverProvider) {
+        this.channels = channels;
+        this.postProcessors = postProcessors;
+        this.chatProperties = chatProperties;
+        this.ragContextExecutor = ragContextExecutor;
+        this.observationRegistryProvider = observationRegistryProvider;
+        this.accessResolverProvider = accessResolverProvider;
+    }
 
     /** 责任链顺序固定（getOrder 不随请求变），启动期排好一次即可（原实现每请求 filter+sorted） */
     @PostConstruct
@@ -66,6 +92,32 @@ public class MultiChannelRetrievalEngine implements RetrievalEngine {
     @TelemetryStep("rag.retrieve")
     public RetrievalResult retrieve(SearchContext context) {
         long t0 = System.currentTimeMillis();
+
+        // 0. 可见范围补齐与短路：直接调用本引擎（绕过 CachingRetrievalEngine）时同样执行范围隔离
+        AccessScope scope = context.getAccessScope();
+        if (scope == null) {
+            DocumentAccessResolver resolver = null;
+            if (accessResolverProvider != null) {
+                resolver = accessResolverProvider.getIfAvailable();
+            }
+            if (resolver != null) {
+                scope = resolver.resolveCurrentUserScope();
+            } else {
+                scope = AccessScope.all();
+            }
+            context.setAccessScope(scope);
+        }
+        if (scope.isNone()) {
+            return RetrievalResult.empty();
+        }
+
+        // 0.5 topK 收口：topK 是最终返回条数的硬上限，contextTopK 只会被压小不会被放大。
+        //    放在派发通道之前，精排超采（contextTopK × 3）与父块聚合都按收口后的数走，
+        //    否则 topK=3 时父块折叠后仍可能溢出（实测 topK=3 返回 19 条）。
+        if (context.getTopK() > 0 && context.getBudget() != null
+                && context.getBudget().getContextTopK() > context.getTopK()) {
+            context.getBudget().setContextTopK(context.getTopK());
+        }
 
         // 1. 收集启用的通道
         List<SearchChannel> enabledChannels = channels.stream()
@@ -160,12 +212,33 @@ public class MultiChannelRetrievalEngine implements RetrievalEngine {
             }
         }
 
-        // 5. 附上排序序号
+        // 5. 最终条数硬上限：topK > 0 时截到 min(topK, contextTopK)，兜住父块折叠等后处理溢出
+        //   （拷贝而非 subList 视图，后处理与上游结果不联动）
+        int cap;
+        if (context.getBudget() != null) {
+            cap = context.getBudget().getContextTopK();
+        } else {
+            cap = context.getTopK();
+        }
+        if (context.getTopK() > 0 && (cap <= 0 || cap > context.getTopK())) {
+            cap = context.getTopK();
+        }
+        if (cap > 0 && processed.size() > cap) {
+            int beforeCap = processed.size();
+            List<RetrievedChunk> capped = new ArrayList<>(cap);
+            for (int i = 0; i < cap; i++) {
+                capped.add(processed.get(i));
+            }
+            processed = capped;
+            log.info("[多通道检索] 超上限截断: {} → {} 条", beforeCap, cap);
+        }
+
+        // 6. 附上排序序号
         for (int i = 0; i < processed.size(); i++) {
             processed.get(i).setRank(i + 1);
         }
 
-        log.info("[多通道检索] 最终结果 {} 条, 总耗时={}ms", processed.size(), System.currentTimeMillis() - t0);
+        log.info("[多通道检索] 最终结果 {} 条(上限 {}), 总耗时={}ms", processed.size(), cap, System.currentTimeMillis() - t0);
         for (int i = 0; i < Math.min(processed.size(), 5); i++) {
             RetrievedChunk c = processed.get(i);
             String src = c.getMetadata() != null ? (String) c.getMetadata().getOrDefault("doc_name", "?") : "?";

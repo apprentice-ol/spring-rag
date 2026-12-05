@@ -40,7 +40,11 @@ telemetry:
   limits:
     summarize: true                  # 输入/输出做摘要（同 application-telemetry-dev.yaml 实测口径）
     truncate: true                   # 超长字段截断
-    max-span-io: 8192                # 单个 span 最大捕获 8KB（原 1 亿）
+    max-span-io: 8192                # 单个 span 最大捕获 8KB（原 1 亿）；也是步骤输入输出紧凑摘要的总长上限
+    # 下面三个粒度只影响结构化日志里的 step.input / step.output。
+    # span 上不写这么宽的摘要：业务步骤的输入输出一律再收成紧凑摘要（字符串 ≤200 字符、数组只留前 3 个、
+    # 对象只留前 10 个键，Summarizer.toCompactJson）。2026-12-05 之前 span 直接挂这里的摘要，
+    # 一条对话 trace 的属性总量到 1.5 MB（去重步骤入参 233 KB），OpenObserve 的瀑布因此又慢又乱。
     summarize-max-string: 2000
     summarize-max-preview: 500
     summarize-max-map-entries: 100
@@ -70,8 +74,8 @@ telemetry:
   openobserve:
     url: ${OPENOBSERVE_URL:http://localhost:5080/api/default}   # API 根地址（到组织 default）
     web-url: ${OPENOBSERVE_WEB_URL:http://localhost:5080}       # Web UI（前端链路追踪页跳转）
-    username: ${OO_USERNAME:admin@dev.local}                    # 账号（真实值放 .env；默认是 dev 假值）
-    password: ${OO_PASSWORD:DevOnly@Local}                      # 密码
+    username: ${OO_USERNAME:${ZO_ROOT_USER_EMAIL:admin@dev.local}}  # 账号（真实值放 .env；默认是 dev 假值）
+    password: ${OO_PASSWORD:${ZO_ROOT_USER_PASSWORD:DevOnly@Local}} # 密码
     stream: springai_rag_logs                                   # 日志流（OpenObserve 规范化为下划线）
     trace-stream: default                                       # trace 流（OTLP traces 默认写入 default）
     query-enabled: true                                         # 是否注册日志/span 查询客户端（读取侧）
@@ -89,21 +93,24 @@ telemetry:
   #    collector.enabled=false 应用直连 otlp-traces-endpoint
   #    OTLP Basic Auth = base64(public-key:secret-key)，真实值放 .env
   #
-  #    属性映射（rag.* → langfuse.*，会话分组/trace tags/TTFT 等）在应用侧完成
-  #    （llm-observability-backends 的 LangfuseAttributeKeyMapper），与 collector 是否在场无关。
-  #
-  #    数据集/评分 API 客户端（llm-observability-backends 的 LangfuseApiClient）：
-  #    优先用 auth=base64(pk:sk)，未配置时回退 public-key+secret-key；
-  #    两者都未配置时该 Bean 不注册（不影响 OTLP 采集）。
-  # ---------------------------------------------------------------
+    #    属性映射（rag.* → langfuse.*，会话分组/trace tags/TTFT 等）在应用侧完成
+    #    （llm-observability-backends 的 LangfuseAttributeKeyMapper），与 collector 是否在场无关；默认关闭，见下方。
+    #
+    #    数据集/评分 API 客户端（llm-observability-backends 的 LangfuseApiClient）：
+    #    优先用 auth=base64(pk:sk)，未配置时回退 public-key+secret-key；
+    #    两者都未配置时该 Bean 不注册（不影响 OTLP 采集）。
+    # ---------------------------------------------------------------
   langfuse:
     url: ${LANGFUSE_URL:http://localhost:3000}                  # Web UI
     public-key: ${LANGFUSE_PUBLIC_KEY:}                         # pk-lf-...
     secret-key: ${LANGFUSE_SECRET_KEY:}                         # sk-lf-...
     auth: ${LANGFUSE_AUTH:}                                     # base64(pk:sk)，数据集 API 优先使用
     otlp-traces-endpoint: ${LANGFUSE_OTLP_TRACES_ENDPOINT:${LANGFUSE_URL:http://localhost:3000}/api/public/otel/v1/traces}
-    # attribute-mapping:
-    #   enabled: true            # false 时 Langfuse 只收 gen_ai.* 原生字段，不展示会话/TTFT 等
+    # 属性 key 兼容映射（gen_ai.* / {ns}.step.* → langfuse.observation.*）。项目已不部署 Langfuse，
+    # 映射出的 langfuse.observation.input/output 与 customer_platform_step.input/output 是同一份值的副本，
+    # 占一条对话 trace 属性量的 32%（2026-12-05 实测），默认关掉；重新接入 Langfuse 时改回 true。
+    attribute-mapping:
+      enabled: false
 
   # ---------------------------------------------------------------
   # 5. Spring AI 内容捕获（telemetry.springai.* 桥接到 spring.ai.chat.observations.*）
@@ -112,6 +119,9 @@ telemetry:
   springai:
     log-prompt: true
     log-completion: true
+    # 一次模型调用在瀑布里只留 chat {model} 一层 span：Spring AI 的外层包装（ChatClient、Advisor）和模型自己的
+    # HTTP 请求不再各占一层（2026-12-05）。要逐层看 ChatClient / Advisor / HTTP 请求时改成 false。
+    collapse-model-call-spans: true
 
   # ---------------------------------------------------------------
   # 6. LLM 成本估算（telemetry.pricing.*，2026-10-12）
@@ -124,3 +134,38 @@ telemetry:
   # ---------------------------------------------------------------
   pricing:
     enabled: true
+
+  # ---------------------------------------------------------------
+  # 7. trace 的采集范围（telemetry.tracing.http-roots，2026-12-05；装配见 TraceRootPolicyConfig）
+  #    只有列出的 HTTP 入口会新开一条 trace，其余请求整棵不产生 span（入口和它下面的 SQL、模型调用都不记）。
+  #    每一项是「方法 + 路径前缀」，路径不含 /api/rag 这段上下文路径，方法可省略；按段匹配，/mcp 同时覆盖
+  #    /mcp/admin/call。不从 HTTP 入口开始的根 span（后台的模型调用、评测项 eval.item）不受这个列表限制，照常采集。
+  #    不要往里加 GET：共用的 otel-collector 有一条 drop-noise 规则会丢掉 "http get …" 的入口 span（除非带
+  #    session.id / gen_ai.system），子 span 却照常转发，结果是追踪列表里一条条没有入口的碎片（2026-12-05 实测，
+  #    26 小时约 5600 条）。那条规则改掉以后再放开 GET。
+  # ---------------------------------------------------------------
+  tracing:
+    http-roots:
+      - POST /chat/stream          # 知识问答（检索 → 精排 → 生成）
+      - POST /mcp                  # MCP 工具调用，以及后台的工具试调 /mcp/admin/call
+      - POST /docs/upload          # 文档入库（同步）
+      - POST /docs/upload-async    # 文档入库（异步）
+      - POST /eval/runs            # 评测：发起运行、重试、单项重评
+      - POST /eval/badcases/       # bad case 的候选检索与答案起草
+      - POST /diagnose/trace       # 诊断
+
+# ---------------------------------------------------------------
+# 8. 框架自带观测的取舍（Spring Boot 的观测开关 management.observations.enable，按观测名前缀匹配）
+# ---------------------------------------------------------------
+management:
+  observations:
+    enable:
+      # Spring Security 的鉴权观测（spring.security.filterchains.* / http.secured.requests.* / authorizations.*）：
+      # 每个请求固定多出 7 个 span（filter-chain before/after、secured request、authorize request/method），
+      # 判定结果恒为放行，混在业务步骤之间只让瀑布变长（2026-12-05 用户反馈 trace 瀑布太乱）。
+      # 要排查鉴权问题时改回 true。其余噪声是按类型判定的，写死在代码里：模型调用自己的 HTTP 请求
+      # （SpringAiSpanShapeTracingHandler）、SET/RESET（JdbcObservationConfig）；哪些 HTTP 入口开 trace 见第 7 段。
+      spring.security: false
+      # 定时任务的执行观测（tasks.scheduled.execution，目前只有 TaskReaper 的回收扫描）：每小时一条独立的小 trace，
+      # 不属于任何链路，整类关掉（2026-12-05）。
+      tasks: false

@@ -2,7 +2,12 @@ package com.jjx.customer.platform.ingestion.service;
 
 import com.baomidou.mybatisplus.extension.toolkit.Db;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.jjx.customer.platform.knowledge.retrieval.DocumentVersionStamp;
+import com.jjx.customer.platform.cache.DocumentVersionStamp;
+import com.jjx.customer.platform.common.auth.AuthPrincipal;
+import com.jjx.customer.platform.common.auth.CurrentUserHolder;
+import com.jjx.customer.platform.ingestion.acl.DocumentAccessService;
+import com.jjx.customer.platform.ingestion.collection.domain.entity.DocCollectionEntity;
+import com.jjx.customer.platform.ingestion.collection.mapper.DocCollectionMapper;
 import com.jjx.customer.platform.ingestion.domain.entity.DocumentEntity;
 import com.jjx.customer.platform.ingestion.domain.entity.IngestionTaskNodeEntity;
 import com.jjx.customer.platform.ingestion.engine.IngestionContext;
@@ -13,7 +18,7 @@ import com.jjx.customer.platform.ingestion.engine.enums.IngestionStatus;
 import com.jjx.customer.platform.ingestion.engine.fetcher.DocumentSource;
 import com.jjx.customer.platform.ingestion.mapper.DocumentMapper;
 import com.jjx.customer.platform.ingestion.mapper.IngestionTaskNodeMapper;
-import com.jjx.customer.platform.storage.domian.dto.StoredFileDTO;
+import com.jjx.customer.platform.storage.domain.dto.StoredFileDTO;
 import com.jjx.customer.platform.storage.service.FileStorageService;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
@@ -44,6 +49,8 @@ public class IngestionEngineService {
     private final IngestionPipelineService pipelineService;
     private final FileStorageService fileStorageService;
     private final DocumentMapper documentMapper;
+    private final DocCollectionMapper collectionMapper;
+    private final DocumentAccessService documentAccessService;
     private final IngestionTaskNodeMapper taskNodeMapper;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
@@ -79,6 +86,18 @@ public class IngestionEngineService {
      */
     public IngestionResult executeTask(String pipelineId, DocumentSource source, byte[] bytes,
                                        String mimeType, Long collectionId, Boolean plainText, String docId) {
+        return executeTask(pipelineId, source, bytes, mimeType, collectionId, plainText, docId, null, null);
+    }
+
+    /**
+     * 执行入库任务（带可见范围与属主；旧 7 参重载转发到本方法）。
+     *
+     * @param visibility  可见范围（PUBLIC / PRIVATE，可空默认 PUBLIC）；collectionId 命中集合时以集合口径为准
+     * @param ownerUserId 属主用户 id（可空；MQ 消费线程无登录态，由生产侧写入消息透传）
+     */
+    public IngestionResult executeTask(String pipelineId, DocumentSource source, byte[] bytes,
+                                       String mimeType, Long collectionId, Boolean plainText, String docId,
+                                       String visibility, String ownerUserId) {
         String taskId = UUID.randomUUID().toString();
 
         String effectiveDocId = StringUtils.hasText(docId) ? docId : taskId;
@@ -128,6 +147,8 @@ public class IngestionEngineService {
             log.warn("[INGEST] 保存原始文件失败（不影响入库）: docId={}, {}", effectiveDocId, e.getMessage());
         }
         entity.setCollectionId(collectionId);
+        entity.setOwnerUserId(resolveOwnerUserId(ownerUserId));
+        entity.setVisibility(resolveVisibility(collectionId, visibility));
         entity.setChunkCount(chunkCount);
         entity.setStatus(status);
         if (result.getError() != null) {
@@ -145,6 +166,34 @@ public class IngestionEngineService {
         log.info("[INGEST] 完成: taskId={}, docId={}, chunks={}, status={}, 总耗时 {}ms",
                 taskId, effectiveDocId, chunkCount, status, System.currentTimeMillis() - startTime);
         return new IngestionResult(effectiveDocId, source.getFileName(), chunkCount, status);
+    }
+
+    /** 属主解析：优先显式参数（MQ 链路），空则取当前登录用户（同步链），再空兜底 local-admin（无登录态历史口径） */
+    private String resolveOwnerUserId(String ownerUserId) {
+        if (StringUtils.hasText(ownerUserId)) {
+            return ownerUserId;
+        }
+        AuthPrincipal principal = CurrentUserHolder.get();
+        if (principal != null && StringUtils.hasText(principal.userId())) {
+            return principal.userId();
+        }
+        return "local-admin";
+    }
+
+    /**
+     * 可见范围解析：归集合时跟随集合口径，独立文档用规范化后的传入值。
+     * 指定了文件集但入库时它已不存在（异步入库的窗口内被删）：收紧为 PRIVATE，不按上传参数兜底——
+     * 上传参数缺省是 PUBLIC，按它兜底会把本该进（可能是私有的）文件集的文档直接公开。
+     */
+    private String resolveVisibility(Long collectionId, String visibility) {
+        if (collectionId != null) {
+            DocCollectionEntity collection = collectionMapper.selectById(collectionId);
+            if (collection != null) {
+                return documentAccessService.normalizeVisibility(collection.getVisibility());
+            }
+            return DocumentAccessService.PRIVATE;
+        }
+        return documentAccessService.normalizeVisibility(visibility);
     }
 
     /**

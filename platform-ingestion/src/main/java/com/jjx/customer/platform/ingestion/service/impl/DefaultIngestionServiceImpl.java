@@ -28,11 +28,19 @@ public class DefaultIngestionServiceImpl implements IngestionService {
     @Override
     public IngestionResult ingest(byte[] bytes, String filename, String mimeType,
                                   Long collectionId, Boolean plainText, String docId) {
+        return ingest(bytes, filename, mimeType, collectionId, plainText, docId, "PUBLIC", null);
+    }
+
+    @Override
+    public IngestionResult ingest(byte[] bytes, String filename, String mimeType,
+                                  Long collectionId, Boolean plainText, String docId,
+                                  String visibility, String ownerUserId) {
         DocumentSource source = DocumentSource.builder()
                 .type(SourceType.FILE)
                 .location(filename)
                 .fileName(filename)
                 .build();
-        return engineService.executeTask(DEFAULT_PIPELINE, source, bytes, mimeType, collectionId, plainText, docId);
+        return engineService.executeTask(DEFAULT_PIPELINE, source, bytes, mimeType, collectionId, plainText,
+                docId, visibility, ownerUserId);
     }
 }

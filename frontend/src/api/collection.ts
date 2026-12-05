@@ -5,6 +5,8 @@ export interface DocCollection {
   name: string
   description: string | null
   docCount: number
+  /** 可见范围：PUBLIC=所有登录用户可检索查看；PRIVATE=仅上传者与被授权者（集合内文档跟随此设置） */
+  visibility: 'PUBLIC' | 'PRIVATE'
   createTime: string
   updateTime: string
 }

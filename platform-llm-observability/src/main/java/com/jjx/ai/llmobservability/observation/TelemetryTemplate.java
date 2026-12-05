@@ -2,6 +2,7 @@ package com.jjx.ai.llmobservability.observation;
 
 import com.jjx.ai.llmobservability.observation.context.ConversationContext;
 import com.jjx.ai.llmobservability.observation.event.TelemetryEvent;
+import com.jjx.ai.llmobservability.observation.llm.LlmPricing;
 import com.jjx.ai.llmobservability.observation.propagation.ConversationContextAccessor;
 import com.jjx.ai.llmobservability.observation.span.TelemetrySpan;
 import com.jjx.ai.llmobservability.observation.span.ObservationSpan;
@@ -43,15 +44,18 @@ public class TelemetryTemplate {
     private final OpenTelemetry openTelemetry;
     private final ObservationPipeline pipeline;
     private final String tracerName;
+    /** 单价表：{@link #usage} 按它把 token 折算成成本；构造时由配置合并默认价目 */
+    private final LlmPricing pricing;
     /** step 返回值 → trace 维度 的提取器注册表（启动期注册，CopyOnWrite 只读并发读）。 */
     private final List<OutputDimensionExtractor<?>> outputExtractors = new CopyOnWriteArrayList<>();
 
     public TelemetryTemplate(ObservationRegistry registry, OpenTelemetry openTelemetry,
-                       ObservationPipeline pipeline, String tracerName) {
+                       ObservationPipeline pipeline, String tracerName, LlmPricing pricing) {
         this.registry = registry;
         this.openTelemetry = openTelemetry;
         this.pipeline = pipeline;
         this.tracerName = tracerName;
+        this.pricing = pricing;
         INSTANCE = this;
     }
 
@@ -267,6 +271,26 @@ public class TelemetryTemplate {
     public void model(String modelName) {
         if (modelName != null && !modelName.isBlank()) {
             tag(AttributeKeys.GEN_AI_REQUEST_MODEL, modelName);
+        }
+    }
+
+    /**
+     * 记录本次模型调用的 token 用量（分批调用由调用方先求和、只记一次），落在当前步骤 span 上，
+     * 并按单价表（telemetry.pricing）写入成本。写的键与 Spring AI Chat / Embedding span 相同
+     * （gen_ai.usage.input_tokens / output_tokens / total_tokens 与 gen_ai.usage.cost(.input/.output)），
+     * 成本面板按模型聚合时无需区分调用方；单价表里没有的模型只记 token、不记成本
+     * （与 LlmCostObservationFilter 口径一致）。须在被 @TelemetryStep 标注的方法体内、span 关闭前调用。
+     */
+    public void usage(String modelName, int inputTokens, int outputTokens) {
+        int totalTokens = inputTokens + outputTokens;
+        tag(AttributeKeys.GEN_AI_USAGE_INPUT_TOKENS, inputTokens);
+        tag(AttributeKeys.GEN_AI_USAGE_OUTPUT_TOKENS, outputTokens);
+        tag(AttributeKeys.GEN_AI_USAGE_TOTAL_TOKENS, totalTokens);
+        LlmPricing.UsageCost cost = pricing.compute(modelName, inputTokens, outputTokens);
+        if (cost != null) {
+            tag(AttributeKeys.GEN_AI_USAGE_COST_INPUT, cost.inputText());
+            tag(AttributeKeys.GEN_AI_USAGE_COST_OUTPUT, cost.outputText());
+            tag(AttributeKeys.GEN_AI_USAGE_COST, cost.totalText());
         }
     }
 

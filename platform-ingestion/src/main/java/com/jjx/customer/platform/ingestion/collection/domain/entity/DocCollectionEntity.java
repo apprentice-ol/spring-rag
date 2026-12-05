@@ -31,6 +31,12 @@ public class DocCollectionEntity {
     /** 集合描述 */
     private String description;
 
+    /** 属主用户（sys_user.id 字符串；历史数据为 local-admin） */
+    private String ownerUserId;
+
+    /** 可见范围：PUBLIC（默认）/ PRIVATE；PRIVATE 时按属主与 sa_doc_acl 授权放行 */
+    private String visibility;
+
     /** 文档数（非 DB 列，由聚合查询回填） */
     @TableField(exist = false)
     private Integer docCount;

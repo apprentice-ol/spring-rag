@@ -1,5 +1,6 @@
 package com.jjx.customer.platform.knowledge.retrieval;
 
+import com.jjx.customer.platform.cache.DocumentVersionStamp;
 import com.jjx.customer.platform.knowledge.retrieval.RetrievalBudget;
 import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
 
@@ -13,10 +14,10 @@ import java.util.Map;
 /**
  * 缓存 key 构造（SHA-256 截断 24 hex，避免 32 位 hashCode 碰撞）。
  * <p><b>硬约束</b>：{@link #retrievalKey} 必须包含 SearchContext 里全部影响检索结果的参数
- * （query/rewrittenQuery/topK/threshold/budget 三值/collectionId/restrictedDocIds/metadata 的
+ * （query/rewrittenQuery/topK/threshold/budget 三值/collectionId/restrictedDocIds/accessScope/metadata 的
  * intent 与 needsWebSearch）——eval 参数扫描靠同一引擎跑不同参数，key 缺任何一项就会把
- * A 参数的结果错配给 B 参数，破坏评测语义。<b>配置级参数</b>（rerank 阈值、通道开关等）
- * 不在 SearchContext 内，无法进 key，由 TTL 兜底（分钟级）。
+ * A 参数的结果错配给 B 参数，破坏评测语义；且不同可见范围用户的检索结果不能串用缓存。
+ * <b>配置级参数</b>（rerank 阈值、通道开关等）不在 SearchContext 内，无法进 key，由 TTL 兜底（分钟级）。
  */
 public final class CacheKeys {
 
@@ -25,7 +26,7 @@ public final class CacheKeys {
     public static final String PREFIX_LOGS = "rag:cache:logs:";
     public static final String PREFIX_ANSWER = "rag:cache:ans:";
     public static final String PREFIX_EMBEDDING = "rag:cache:emb:";
-    public static final String PREFIX_DOCVER = "rag:cache:docver:";
+    public static final String PREFIX_DOCVER = DocumentVersionStamp.PREFIX_DOCVER;
     /** 全部缓存键的公共前缀（SCAN 聚合用） */
     public static final String PREFIX_ALL = "rag:cache:";
 
@@ -91,6 +92,11 @@ public final class CacheKeys {
             parts.add("no-meta");
             parts.add("no-meta");
         }
+        String scopeKey = "all";
+        if (ctx.getAccessScope() != null) {
+            scopeKey = ctx.getAccessScope().scopeKey();
+        }
+        parts.add(scopeKey);
         parts.add(String.valueOf(docver));
         return PREFIX_RETRIEVAL + hash(parts.toArray(new String[0]));
     }
@@ -101,10 +107,21 @@ public final class CacheKeys {
                 keyword, level, String.valueOf(limit));
     }
 
-    /** 精确答案：问题 + agent 范式 + 文档版本号 + prompt 内容指纹
-     *  （换范式/重灌文档/改任一层 prompt 自然失效——不变量 5 的缓存侧落点）。 */
+    /** 精确答案：问题 + agent 范式 + 文档版本号 + prompt 内容指纹（默认全可见范围）。 */
     public static String answerKey(String question, String paradigm, long docver, String promptHash) {
-        return PREFIX_ANSWER + hash(question, paradigm, String.valueOf(docver), promptHash);
+        return answerKey(question, paradigm, docver, promptHash, "all");
+    }
+
+    /** 精确答案：问题 + agent 范式 + 文档版本号 + prompt 内容指纹 + 可见范围指纹
+     *  （换范式/重灌文档/改任一层 prompt/换可见范围自然失效——不变量 5 的缓存侧落点）。 */
+    public static String answerKey(String question, String paradigm, long docver, String promptHash, String scopeKey) {
+        String effectiveScope;
+        if (scopeKey == null || scopeKey.isBlank()) {
+            effectiveScope = "all";
+        } else {
+            effectiveScope = scopeKey;
+        }
+        return PREFIX_ANSWER + hash(question, paradigm, String.valueOf(docver), promptHash, effectiveScope);
     }
 
     /** 查询 embedding：模型标识 + 查询文本。 */
@@ -114,6 +131,6 @@ public final class CacheKeys {
 
     /** 文档版本号键（collectionId 的字符串形式，全库哨兵 "_all"）。 */
     public static String docverKey(String collectionKey) {
-        return PREFIX_DOCVER + collectionKey;
+        return DocumentVersionStamp.docverKey(collectionKey);
     }
 }

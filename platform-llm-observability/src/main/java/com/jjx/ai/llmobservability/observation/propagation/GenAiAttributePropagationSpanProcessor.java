@@ -27,8 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * 把本次 trace 中<b>最近一次真实模型调用</b>的字段实时补到根 span 和 {@code rag.chat} 入口 span。</p>
  *
  * <p>只复制请求/响应模型、system、operation.name、token usage 等低敏感 GenAI 属性；
- * 不复制 prompt/completion 原文，避免把大字段重复写到根 span。业务 step 的
- * {@code gen_ai.input/output.messages} 不带模型和 usage，因此不会被误判为真实 LLM span。</p>
+ * 不复制 prompt/completion 原文，避免把大字段重复写到根 span。业务 step 的输入输出写在
+ * {@code {ns}.step.input/output} 上，不带模型和 usage，因此不会被误判为真实 LLM span。</p>
  */
 public final class GenAiAttributePropagationSpanProcessor implements SpanProcessor {
 
@@ -117,9 +117,9 @@ public final class GenAiAttributePropagationSpanProcessor implements SpanProcess
         Map<String, String> conversationOutput = conversationOutputAttributes(span.getName(), attrs);
         if (!conversationOutput.isEmpty()) {
             // 分工与 ConversationContext 一致：根 span 收对话级（gen_ai 消息数组），
-            // 入口 step 收步骤级（裸 output 键）——兜底不引入第二套键
+            // 入口 step 收步骤级（带命名空间的 output 键）——不引入第二套键
             applyCopiedAttributes(targets.root, single(AttributeKeys.TRACE_OUTPUT, conversationOutput));
-            applyCopiedAttributes(targets.entry, single(AttributeKeys.STEP_OUTPUT, conversationOutput));
+            applyCopiedAttributes(targets.entry, single(AttributeKeys.stepOutput(), conversationOutput));
         }
 
         if (targets.root != null
@@ -194,7 +194,7 @@ public final class GenAiAttributePropagationSpanProcessor implements SpanProcess
     }
 
     /**
-     * 最终回答 span（rag.answer / rag.chitchat）结束时，把 output 与 gen_ai.output.messages
+     * 最终回答 span（rag.answer / rag.chitchat）结束时，把步骤级 output 与 gen_ai.output.messages
      * 补写到 root 和 rag.chat 入口 span。这样即使异步流式回写 conversationOutput 时 HTTP server
      * span 已结束，也能尽量让 OpenObserve 外层 traces 表看到最终输出。
      */
@@ -203,10 +203,10 @@ public final class GenAiAttributePropagationSpanProcessor implements SpanProcess
             return Map.of();
         }
         Map<String, String> copied = new LinkedHashMap<>();
-        String rawOutput = attrs.get(AttributeKeys.STEP_OUTPUT);
+        String rawOutput = attrs.get(AttributeKeys.stepOutput());
         String rawGenAiOutput = attrs.get(AttributeKeys.TRACE_OUTPUT);
         if (hasText(rawOutput)) {
-            copied.put(AttributeKeys.STEP_OUTPUT, rawOutput);
+            copied.put(AttributeKeys.stepOutput(), rawOutput);
         }
         String outputText = hasText(rawGenAiOutput) ? rawGenAiOutput : rawOutput;
         if (hasText(outputText)) {

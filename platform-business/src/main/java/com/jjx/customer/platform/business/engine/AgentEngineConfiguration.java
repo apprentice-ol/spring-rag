@@ -8,8 +8,7 @@ import com.agentframework.definition.workflow.WorkflowDefinition;
 import com.agentframework.engine.contextmanager.ContextManager;
 import com.agentframework.engine.core.Engine;
 import com.agentframework.engine.core.EngineBuilder;
-import com.agentframework.engine.toolexecutor.DefaultToolExecutor;
-import com.agentframework.engine.toolexecutor.DefaultToolRegistry;
+import com.agentframework.engine.toolexecutor.*;
 import com.agentframework.infra.modelgateway.DefaultModelGateway;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jjx.ai.llmobservability.observation.propagation.ContextPropagator;
@@ -36,16 +35,17 @@ import com.jjx.customer.platform.business.workflow.common.ActExecutor;
 import com.jjx.customer.platform.config.llm.SpringAiModelProvider;
 import com.jjx.customer.platform.config.properties.AgentProperties;
 import com.jjx.customer.platform.config.properties.ChatProperties;
-import com.jjx.customer.platform.knowledge.retrieval.RetrievalEngine;
-import com.jjx.customer.platform.knowledge.tools.RetrievalTool;
-import com.jjx.customer.platform.mcp.McpExtensionToolSource;
-import com.jjx.customer.platform.observe.openobserve.OpenObserveLogQueryClient;
-import com.jjx.customer.platform.prompt.snapshot.PromptStorePromptProvider;
+import com.jjx.ai.llmobservability.backends.openobserve.OpenObserveLogQueryClient;
+import com.jjx.customer.platform.business.knowledge.tool.RetrievalTool;
+import com.jjx.customer.platform.business.mcp.McpExtensionTool;
+import com.jjx.customer.platform.business.mcp.McpExtensionToolSource;
 import com.jjx.customer.platform.routing.RouteRegistry;
 import jakarta.annotation.PostConstruct;
 import org.springframework.ai.chat.model.ChatModel;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -53,6 +53,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import javax.sql.DataSource;
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -92,15 +94,16 @@ public class AgentEngineConfiguration {
     @Bean
     public TaskFollowUpQa taskFollowUpQa(DefaultModelGateway gateway,
             PromptStorePromptProvider promptProvider, ObjectMapper objectMapper,
-            RetrievalEngine retrievalEngine, ChatProperties chatProperties,
-            @Value("${rag.rerank.min-relevance-score:0.0}") double minRelevanceScore) {
-        RetrievalTool retrievalTool = new RetrievalTool(retrievalEngine, chatProperties.getTopK(),
-                chatProperties.getSimilarityThreshold(), chatProperties.getRecallBudget(),
-                chatProperties.getCandidateLimit(), chatProperties.getContextTopK(), minRelevanceScore);
+            @Qualifier("knowledgeMcpToolCallbackProvider") ToolCallbackProvider knowledgeMcpProvider,
+            ChatProperties chatProperties) {
+        RetrievalTool retrievalTool = new RetrievalTool(knowledgeMcpProvider, objectMapper,
+                chatProperties.getTopK(), chatProperties.getSimilarityThreshold(),
+                chatProperties.getRecallBudget(), chatProperties.getCandidateLimit(),
+                chatProperties.getContextTopK());
         TaskFollowUpQa.Retriever retriever = query -> {
-            com.agentframework.engine.toolexecutor.ToolResult result = retrievalTool.invoke(
-                    com.agentframework.engine.toolexecutor.ToolInput.of(Map.of("query", query)),
-                    com.agentframework.engine.toolexecutor.ToolContext.of("task-qa", "task_qa_retrieve"));
+            ToolResult result = retrievalTool.invoke(
+                    ToolInput.of(Map.of("query", query)),
+                    ToolContext.of("task-qa", "task_qa_retrieve"));
             if (!result.success()) {
                 // 抛出走 QA 的统一降级（empty → 重跑），别把失败文本冒充检索命中喂给模型
                 throw new IllegalStateException("知识检索失败: " + result.error());
@@ -166,10 +169,19 @@ public class AgentEngineConfiguration {
         return new MicrometerTracerAdapter(obsTemplate);
     }
 
+    /** ops_diagnose 接入的内置 OpenObserve MCP 性能/报错/状态分析工具白名单。 */
+    private static final Set<String> OPS_OBSERVABILITY_MCP_TOOLS = Set.of(
+            "oo_query_trace_spans",
+            "oo_find_slow_traces",
+            "oo_top_error_patterns",
+            "oo_service_health_summary",
+            "oo_llm_usage_summary");
+
     @Bean(destroyMethod = "close")
     public Engine agentEngine(ChatModel chatModel,
                               PromptStorePromptProvider promptProvider,
-                              RetrievalEngine retrievalEngine,
+                              @Qualifier("knowledgeMcpToolCallbackProvider") ToolCallbackProvider knowledgeMcpProvider,
+                              @Qualifier("observabilityMcpToolCallbackProvider") ObjectProvider<ToolCallbackProvider> observabilityMcpProvider,
                               DataSource dataSource,
                               ObjectMapper objectMapper,
                               AgentProperties agentProperties,
@@ -179,15 +191,14 @@ public class AgentEngineConfiguration {
                               IntentClassifier intentClassifier,
                               RouteRegistry routeRegistry,
                               QueryRewriter queryRewriter,
-                              MicrometerTracerAdapter micrometerTracer,
-                              @Value("${rag.rerank.min-relevance-score:0.0}") double minRelevanceScore) {
+                              MicrometerTracerAdapter micrometerTracer) {
 
         // ---- 工具面（共享注册表：RAG 检索 + ops 诊断 + 时间）----
         DefaultToolRegistry sharedRegistry = new DefaultToolRegistry();
-        RetrievalTool retrievalTool = new RetrievalTool(retrievalEngine,
+        RetrievalTool retrievalTool = new RetrievalTool(knowledgeMcpProvider, objectMapper,
                 chatProperties.getTopK(), chatProperties.getSimilarityThreshold(),
                 chatProperties.getRecallBudget(), chatProperties.getCandidateLimit(),
-                chatProperties.getContextTopK(), minRelevanceScore);
+                chatProperties.getContextTopK());
         ValidateRequestTool validateTool = new ValidateRequestTool(objectMapper);
         CurrentTimeTool currentTimeTool = new CurrentTimeTool();
         OpenObserveLogQueryClient ooClient = new OpenObserveLogQueryClient(opsProperties.openobserveOrDefault(), objectMapper);
@@ -197,6 +208,42 @@ public class AgentEngineConfiguration {
         sharedRegistry.register(validateTool);
         sharedRegistry.register(currentTimeTool);
         sharedRegistry.register(queryLogsTool);
+
+        List<String> opsAllowedTools = new ArrayList<>(List.of(
+                QueryLogsTool.TOOL_ID,
+                RetrievalTool.TOOL_ID,
+                ValidateRequestTool.TOOL_ID,
+                CurrentTimeTool.TOOL_ID));
+        // Prompt 协议块描述（think 模板组合用）
+        Map<String, String> schemaText = new LinkedHashMap<>();
+        schemaText.put(RetrievalTool.TOOL_ID, OpsPrompts.describeTool(retrievalTool.schema()));
+        schemaText.put(ValidateRequestTool.TOOL_ID, OpsPrompts.describeTool(validateTool.schema()));
+        schemaText.put(CurrentTimeTool.TOOL_ID, OpsPrompts.describeTool(currentTimeTool.schema()));
+        schemaText.put(QueryLogsTool.TOOL_ID, OpsPrompts.describeTool(queryLogsTool.schema()));
+
+        // 内置 OpenObserve MCP 分析工具（可选注入，query-enabled=false 时自动跳过不阻断启动）
+        ToolCallbackProvider ooProvider = null;
+        if (observabilityMcpProvider != null) {
+            ooProvider = observabilityMcpProvider.getIfAvailable();
+        }
+        if (ooProvider != null) {
+            ToolCallback[] callbacks = ooProvider.getToolCallbacks();
+            if (callbacks != null) {
+                for (ToolCallback callback : callbacks) {
+                    if (callback == null || callback.getToolDefinition() == null) {
+                        continue;
+                    }
+                    String name = callback.getToolDefinition().name();
+                    if (OPS_OBSERVABILITY_MCP_TOOLS.contains(name)) {
+                        McpExtensionTool mcpTool = new McpExtensionTool(callback, "");
+                        sharedRegistry.register(mcpTool);
+                        opsAllowedTools.add(mcpTool.id());
+                        schemaText.put(mcpTool.id(), OpsPrompts.describeTool(mcpTool.schema()));
+                    }
+                }
+            }
+        }
+
         // MCP 外部工具（默认关闭；启用时与本地工具同权进共享注册表）
         mcpToolSource.tools().forEach(sharedRegistry::register);
 
@@ -205,12 +252,6 @@ public class AgentEngineConfiguration {
         GatewayModelAdapter sideModel = new GatewayModelAdapter(gateway);
         int maxLlmCalls = agentProperties.getWorkflow().getMaxLlmCalls();
 
-        // Prompt 协议块描述（think 模板组合用）
-        Map<String, String> schemaText = Map.of(
-                RetrievalTool.TOOL_ID, OpsPrompts.describeTool(retrievalTool.schema()),
-                ValidateRequestTool.TOOL_ID, OpsPrompts.describeTool(validateTool.schema()),
-                CurrentTimeTool.TOOL_ID, OpsPrompts.describeTool(currentTimeTool.schema()),
-                QueryLogsTool.TOOL_ID, OpsPrompts.describeTool(queryLogsTool.schema()));
         java.util.function.Function<String, String> promptBody = promptBodyOf(promptProvider);
         SharedDeps deps = new SharedDeps(sharedRegistry, toolExecutor, objectMapper, sideModel,
                 Clock.systemDefaultZone(), maxLlmCalls, schemaText, validateTool,
@@ -234,8 +275,7 @@ public class AgentEngineConfiguration {
                 .agent(AgentDefinition.builder(AgentCatalog.OPS.id())
                         .workflow(OpsDiagnoseWorkflowFactory.WORKFLOW_ID)
                         .model(SpringAiModelProvider.PROVIDER_ID, "chat")
-                        .toolPolicy(ToolPolicy.only(QueryLogsTool.TOOL_ID, RetrievalTool.TOOL_ID,
-                                ValidateRequestTool.TOOL_ID, CurrentTimeTool.TOOL_ID))
+                        .toolPolicy(ToolPolicy.only(opsAllowedTools.toArray(new String[0])))
                         .quota(QuotaPolicy.of(2_000_000, agentProperties.getWorkflow().getTimeoutSeconds(), 60))
                         .build());
 

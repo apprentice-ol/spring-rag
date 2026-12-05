@@ -13,12 +13,20 @@
 
     <artifactId>platform-common</artifactId>
     <name>platform-common</name>
-    <description>RAG 平台通用基础模块（异常、上下文、工具类等）</description>
+    <description>RAG 平台通用基础模块（异常、上下文、工具类、跨域共享契约与配置、缓存能力）</description>
 
     <dependencies>
+        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-llm-observability</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency>
+        <dependency><groupId>org.springframework.ai</groupId><artifactId>spring-ai-starter-model-openai</artifactId></dependency>
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-redis</artifactId></dependency>
+        <dependency><groupId>org.redisson</groupId><artifactId>redisson</artifactId><version>${redisson.version}</version></dependency>
+        <dependency><groupId>org.redisson</groupId><artifactId>redisson-spring-boot-starter</artifactId><version>${redisson.version}</version></dependency>
+        <dependency><groupId>io.micrometer</groupId><artifactId>micrometer-core</artifactId></dependency>
+        <dependency><groupId>io.micrometer</groupId><artifactId>context-propagation</artifactId></dependency>
+        <dependency><groupId>com.squareup.okhttp3</groupId><artifactId>okhttp</artifactId><version>${okhttp.version}</version></dependency>
         <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId></dependency>
         <dependency><groupId>com.baomidou</groupId><artifactId>mybatis-plus-spring-boot3-starter</artifactId><version>${mybatis-plus.version}</version></dependency>
-        <dependency><groupId>io.micrometer</groupId><artifactId>context-propagation</artifactId></dependency>
         <!-- LLM JSON 解析（JsonResponseParser / LLMResponseCleaner） -->
         <dependency>
             <groupId>com.google.code.gson</groupId>
@@ -26,7 +34,6 @@
             <version>2.11.0</version>
         </dependency>
 
-        <!-- JSON Schema 校验（JsonSchemaValidator，自 business ops/tool 下沉） -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
@@ -38,26 +45,21 @@
             <artifactId>hutool-all</artifactId>
             <version>${hutool-all.version}</version>
         </dependency>
-
-        <!-- Spring 事务抽象（DelegatingTransactionListener） -->
-        <dependency>
-            <groupId>org.springframework</groupId>
-            <artifactId>spring-tx</artifactId>
-        </dependency>
-
-        <!-- RocketMQ：消息队列（MqProducer / RocketMqProducer） -->
-        <dependency>
-            <groupId>org.apache.rocketmq</groupId>
-            <artifactId>rocketmq-spring-boot-starter</artifactId>
-            <version>${rocketmq-spring.version}</version>
-        </dependency>
-
-        <!-- Redis：RedisStreamMqProducer 依赖（可选；app 已传递引入，运行期类一定存在） -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-data-redis</artifactId>
-            <optional>true</optional>
-        </dependency>
-
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

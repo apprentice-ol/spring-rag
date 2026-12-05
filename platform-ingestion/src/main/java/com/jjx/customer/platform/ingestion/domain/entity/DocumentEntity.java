@@ -51,6 +51,12 @@ public class DocumentEntity {
     /** 所属集合 ID（NULL=独立文件，未归入任何集合） */
     private Long collectionId;
 
+    /** 属主用户（sys_user.id 字符串；历史数据为 local-admin） */
+    private String ownerUserId;
+
+    /** 可见范围：PUBLIC（默认）/ PRIVATE；集合内文档的可见性跟随所属集合判定 */
+    private String visibility;
+
     /** 记录创建时间，入库时自动设置 */
     private LocalDateTime createdAt;
 

@@ -1,6 +1,6 @@
 package com.jjx.customer.platform.business.orchestration;
 
-import com.jjx.customer.platform.business.runtime.DegradeGuard;
+import com.jjx.customer.platform.cache.DegradeGuard;
 import com.jjx.customer.platform.delivery.DeliveryPortFactory;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;

@@ -1,5 +1,7 @@
 package com.agentframework.crosscutting.metrics;
 
+import java.util.List;
+
 /**
  * 指标导出扩展点：把采样点推送到 Prometheus、日志或自研平台。
  */
@@ -11,5 +13,5 @@ public interface MetricExporter {
      *
      * @param samples 采样点列表
      */
-    void export(java.util.List<MetricSample> samples);
+    void export(List<MetricSample> samples);
 }

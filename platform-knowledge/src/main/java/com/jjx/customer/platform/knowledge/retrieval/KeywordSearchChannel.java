@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jjx.ai.llmobservability.observation.annotation.TelemetryStep;
 import com.jjx.customer.platform.common.util.TextPreviews;
+import com.jjx.customer.platform.document.AccessScope;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -65,15 +66,41 @@ public class KeywordSearchChannel implements SearchChannel {
     public SearchChannelResult search(SearchContext context) {
         long t0 = System.currentTimeMillis();
 
+        AccessScope scope = context.getAccessScope();
+        if (scope != null && scope.isNone()) {
+            return SearchChannelResult.builder()
+                    .channelType(SearchChannelType.KEYWORD)
+                    .channelName(getName())
+                    .chunks(List.of())
+                    .latencyMs(System.currentTimeMillis() - t0)
+                    .build();
+        }
+        if (scope != null && scope.mode() == AccessScope.Mode.INCLUDE && scope.docIds().isEmpty()) {
+            return SearchChannelResult.builder()
+                    .channelType(SearchChannelType.KEYWORD)
+                    .channelName(getName())
+                    .chunks(List.of())
+                    .latencyMs(System.currentTimeMillis() - t0)
+                    .build();
+        }
+
         // 与向量通道一致用改写后 query（LLM 改写保证保留全部语义与专有名词，同时去除"请问"等噪声）
-        String query = context.getRewrittenQuery() != null
-                ? context.getRewrittenQuery() : context.getQuery();
+        String query;
+        if (context.getRewrittenQuery() != null) {
+            query = context.getRewrittenQuery();
+        } else {
+            query = context.getQuery();
+        }
         if (query == null) {
             query = "";
         }
 
-        int topK = context.getBudget() != null
-                ? context.getBudget().getRecallBudget() : context.getTopK();
+        int topK;
+        if (context.getBudget() != null) {
+            topK = context.getBudget().getRecallBudget();
+        } else {
+            topK = context.getTopK();
+        }
 
         // 把 query 拆成关键词（整词 + 2 字滑窗子词，与 bm25 模式共用 QueryTermSplitter）
         QueryTermSplitter.SplitResult split = QueryTermSplitter.split(query);
@@ -99,7 +126,8 @@ public class KeywordSearchChannel implements SearchChannel {
         // 每个子词都会因文档名命中而计分，全部块同分、排序退化回 chunk_index。
         StringBuilder sql = new StringBuilder();
         sql.append("SELECT content, metadata, (");
-        List<Object> params = new ArrayList<>();
+        List<Object> selectParams = new ArrayList<>();
+        List<Object> whereTermParams = new ArrayList<>();
         List<String> selectGroups = new ArrayList<>();
         List<String> whereGroups = new ArrayList<>();
         for (String t : terms) {
@@ -108,46 +136,63 @@ public class KeywordSearchChannel implements SearchChannel {
                     + " OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(metadata::jsonb -> 'keywords') kw"
                     + " WHERE char_length(kw) >= 2 AND ? ILIKE '%' || kw || '%'))";
             String docCond = "(metadata::jsonb ->> 'doc_name' ILIKE '%' || ? || '%')";
-            String cond = wholeTerms.contains(t) ? kwCond + " OR " + docCond : kwCond;
+            boolean isWhole = wholeTerms.contains(t);
+            String cond;
+            if (isWhole) {
+                cond = kwCond + " OR " + docCond;
+            } else {
+                cond = kwCond;
+            }
             // SELECT 侧计数需 ::int（整词 cond 是 kwCond OR docCond 并列括号，须整体再包一层，
             // 否则 ::int 只作用于末位括号，变成 boolean OR integer）；WHERE 侧必须是布尔表达式
             selectGroups.add("(" + cond + ")::int");
             whereGroups.add(cond);
-            // cond 在 SELECT 与 WHERE 各出现一次（每处 2~3 个占位符），共需绑定 4~6 个参数
-            params.add(t);
-            params.add(t);
-            if (wholeTerms.contains(t)) {
-                params.add(t);
-            }
-            params.add(t);
-            params.add(t);
-            if (wholeTerms.contains(t)) {
-                params.add(t);
+            // 分离 SELECT 与 WHERE 占位符参数，确保中间插入 WHERE 过滤条件时绑定顺序严格对齐
+            selectParams.add(t);
+            selectParams.add(t);
+            whereTermParams.add(t);
+            whereTermParams.add(t);
+            if (isWhole) {
+                selectParams.add(t);
+                whereTermParams.add(t);
             }
         }
+        List<Object> params = new ArrayList<>();
         sql.append(String.join(" + ", selectGroups));
+        params.addAll(selectParams);
         sql.append(") AS hit_cnt FROM spring_ai_store_vector WHERE ");
-        // collection 过滤（可选）：值直拼（Long 无注入面），不动下方 params 既有绑定顺序——
-        // 原实现的 SELECT/WHERE 占位符按循环混合追加，插参数会错位
+
         Long collectionId = context.getCollectionId();
         Set<String> restrictedDocIds = context.getRestrictedDocIds();
-        boolean hasDocFilter = restrictedDocIds != null && !restrictedDocIds.isEmpty();
-        if (collectionId != null || hasDocFilter) {
-            List<String> filters = new ArrayList<>();
-            if (collectionId != null) {
-                filters.add("metadata->>'collection_id' = " + collectionId);
-            }
-            if (hasDocFilter) {
-                filters.add("metadata->>'doc_id' IN ("
-                        + String.join(",", Collections.nCopies(restrictedDocIds.size(), "?")) + ")");
-                params.addAll(restrictedDocIds);
-            }
+        List<String> filters = new ArrayList<>();
+        List<Object> filterParams = new ArrayList<>();
+        if (collectionId != null) {
+            filters.add("metadata->>'collection_id' = ?");
+            filterParams.add(String.valueOf(collectionId));
+        }
+        if (restrictedDocIds != null && !restrictedDocIds.isEmpty()) {
+            filters.add("metadata->>'doc_id' IN ("
+                    + String.join(",", Collections.nCopies(restrictedDocIds.size(), "?")) + ")");
+            filterParams.addAll(restrictedDocIds);
+        }
+        if (scope != null && scope.mode() == AccessScope.Mode.INCLUDE) {
+            filters.add("metadata->>'doc_id' IN ("
+                    + String.join(",", Collections.nCopies(scope.docIds().size(), "?")) + ")");
+            filterParams.addAll(scope.docIds());
+        } else if (scope != null && scope.mode() == AccessScope.Mode.EXCLUDE && !scope.docIds().isEmpty()) {
+            filters.add("metadata->>'doc_id' NOT IN ("
+                    + String.join(",", Collections.nCopies(scope.docIds().size(), "?")) + ")");
+            filterParams.addAll(scope.docIds());
+        }
+        if (!filters.isEmpty()) {
             sql.append(String.join(" AND ", filters)).append(" AND (");
+            params.addAll(filterParams);
             sql.append(String.join(" OR ", whereGroups));
             sql.append(")");
         } else {
             sql.append(String.join(" OR ", whereGroups));
         }
+        params.addAll(whereTermParams);
         // 命中数降序；同分按文档内阅读顺序（doc 路由会把整篇文档拉进来，chunk_index 还原原文顺序）
         sql.append(" ORDER BY hit_cnt DESC, (metadata::jsonb ->> 'chunk_index')::int ASC LIMIT ?");
         params.add(topK);

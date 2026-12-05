@@ -2,12 +2,8 @@ package com.jjx.customer.platform.knowledge.retrieval;
 import com.jjx.customer.platform.cache.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.jjx.customer.platform.knowledge.retrieval.MultiChannelRetrievalEngine;
-import com.jjx.customer.platform.knowledge.retrieval.RetrievedChunk;
-import com.jjx.customer.platform.knowledge.retrieval.SearchChannel;
-import com.jjx.customer.platform.knowledge.retrieval.SearchChannelResult;
-import com.jjx.customer.platform.knowledge.retrieval.SearchChannelType;
-import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
+import com.jjx.customer.platform.document.AccessScope;
+import com.jjx.customer.platform.document.DocumentAccessResolver;
 import com.jjx.customer.platform.config.properties.ChatProperties;
 import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.Test;
@@ -16,6 +12,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -108,12 +105,31 @@ class CachingRetrievalEngineTest {
         };
     }
 
+    private static ObjectProvider<DocumentAccessResolver> resolverProvider(DocumentAccessResolver resolver) {
+        return new ObjectProvider<>() {
+            @Override
+            public DocumentAccessResolver getObject() {
+                if (resolver == null) {
+                    throw new org.springframework.beans.factory.NoSuchBeanDefinitionException("no resolver");
+                }
+                return resolver;
+            }
+        };
+    }
+
     private CachingRetrievalEngine engine(CountingChannel channel, FakeCacheStore store,
                                           CacheProperties props, long ver, long freq) {
+        return engine(channel, store, props, ver, freq, null);
+    }
+
+    private CachingRetrievalEngine engine(CountingChannel channel, FakeCacheStore store,
+                                          CacheProperties props, long ver, long freq,
+                                          DocumentAccessResolver resolver) {
+        ObjectProvider<DocumentAccessResolver> provider = resolverProvider(resolver);
         MultiChannelRetrievalEngine delegate = new MultiChannelRetrievalEngine(
-                List.of(channel), List.of(), new ChatProperties(), Runnable::run, noRegistry());
+                List.of(channel), List.of(), new ChatProperties(), Runnable::run, noRegistry(), provider);
         return new CachingRetrievalEngine(delegate, store, props, new ObjectMapper(), stamp(ver),
-                new FixedTracker(freq), new CacheFrequencyPolicy(props));
+                new FixedTracker(freq), new CacheFrequencyPolicy(props), provider);
     }
 
     @Test
@@ -271,5 +287,50 @@ class CachingRetrievalEngineTest {
         cacheEngine.retrieve(ctx());
         assertEquals(1, store.data.size());
         assertTrue(store.ttls.containsValue(Duration.ofMinutes(10)));
+    }
+
+    @Test
+    void 不同可见范围不串用检索缓存_先解析scope再算key() {
+        CountingChannel channel = new CountingChannel();
+        FakeCacheStore store = new FakeCacheStore();
+        AtomicReference<AccessScope> currentScope = new AtomicReference<>(AccessScope.include(List.of("d-1")));
+        CachingRetrievalEngine cacheEngine = engine(channel, store, new CacheProperties(), 1, 3,
+                currentScope::get);
+
+        SearchContext ctxA = ctx();
+        cacheEngine.retrieve(ctxA);
+        assertEquals(AccessScope.Mode.INCLUDE, ctxA.getAccessScope().mode());
+        assertEquals(1, channel.calls);
+
+        // 同范围再查命中缓存
+        cacheEngine.retrieve(ctx());
+        assertEquals(1, channel.calls);
+
+        // 切换用户可见范围后必须 miss 并重新检索、各自独立缓存
+        currentScope.set(AccessScope.include(List.of("d-2")));
+        SearchContext ctxB = ctx();
+        cacheEngine.retrieve(ctxB);
+        assertEquals(2, channel.calls);
+        assertEquals(2, store.data.size());
+    }
+
+    @Test
+    void 可见范围NONE短路返回空_不查通道不读写缓存() {
+        CountingChannel channel = new CountingChannel();
+        FakeCacheStore store = new FakeCacheStore();
+        CachingRetrievalEngine cacheEngine = engine(channel, store, new CacheProperties(), 1, 3,
+                AccessScope::none);
+
+        MultiChannelRetrievalEngine.RetrievalResult result = cacheEngine.retrieve(ctx());
+        assertTrue(result.isEmpty());
+        assertEquals(0, channel.calls, "NONE 不得派发任何通道");
+        assertEquals(0, store.data.size(), "NONE 不得写缓存");
+
+        // 直接调用 MultiChannelRetrievalEngine 同样短路
+        MultiChannelRetrievalEngine direct = new MultiChannelRetrievalEngine(
+                List.of(channel), List.of(), new ChatProperties(), Runnable::run,
+                noRegistry(), resolverProvider(AccessScope::none));
+        assertTrue(direct.retrieve(ctx()).isEmpty());
+        assertEquals(0, channel.calls);
     }
 }

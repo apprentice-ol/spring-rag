@@ -1,5 +1,8 @@
 package com.jjx.customer.platform.ingestion.collection.controller;
 
+import com.jjx.customer.platform.ingestion.acl.DocumentAccessService;
+import com.jjx.customer.platform.ingestion.acl.VisibilityUpdateRequest;
+import com.jjx.customer.platform.ingestion.acl.VisibilityView;
 import com.jjx.customer.platform.ingestion.collection.domain.entity.DocCollectionEntity;
 import com.jjx.customer.platform.ingestion.collection.service.DocCollectionService;
 import java.util.List;
@@ -14,14 +17,17 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.security.access.prepost.PreAuthorize;
 
-/** 文档集合（文件集）CRUD + 归集。路径挂在 /docs 下，与 IngestionController 同源。 */
+/** 文档集合（文件集）CRUD + 归集 + 可见范围。路径挂在 /docs 下，与 IngestionController 同源。 */
 @RestController
 @RequestMapping("/docs/collections")
 @RequiredArgsConstructor
+@PreAuthorize("hasAuthority('knowledge:document:assign')")
 public class DocCollectionController {
 
     private final DocCollectionService collectionService;
+    private final DocumentAccessService documentAccessService;
 
     @PostMapping
     public Map<String, Object> create(@RequestBody CreateCollectionRequest req) {
@@ -29,9 +35,23 @@ public class DocCollectionController {
         return Map.of("id", id);
     }
 
+    /** 列表可见集合按当前用户过滤（方法级放宽：有 list 或 assign 任一权限即可，集合本身再按权限过滤） */
     @GetMapping
+    @PreAuthorize("hasAnyAuthority('knowledge:document:list','knowledge:document:assign')")
     public List<DocCollectionEntity> list() {
         return collectionService.list();
+    }
+
+    /** 文件集可见范围（visibility + 授权明细） */
+    @GetMapping("/{id}/visibility")
+    public VisibilityView getVisibility(@PathVariable Long id) {
+        return documentAccessService.getCollectionVisibility(id);
+    }
+
+    /** 改文件集可见范围（PRIVATE 时整体替换授权行，并同步集合内文档口径） */
+    @PutMapping("/{id}/visibility")
+    public VisibilityView updateVisibility(@PathVariable Long id, @RequestBody VisibilityUpdateRequest req) {
+        return documentAccessService.updateCollectionVisibility(id, req);
     }
 
     /** 改集合名称/描述 */

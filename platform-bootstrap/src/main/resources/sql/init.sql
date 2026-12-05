@@ -16,10 +16,19 @@ CREATE TABLE IF NOT EXISTS spring_ai_store_vector (
     metadata    JSONB         DEFAULT '{}',
     embedding   VECTOR(1024)  NOT NULL
 );
--- HNSW 索引（如数据量大可提升检索速度；空表时仅注册，无实际索引结构）
-CREATE INDEX IF NOT EXISTS idx_spr_ai_store_vec_emb
+-- halfvec 索引：体积约为 float4 索引的 1/3（实测 54MB vs 171MB @ 2 万条 1024 维），默认 shared_buffers(128MB) 装得下；
+-- 召回与 float4 索引持平（ef_search=200：3 条查询 58/57/59 vs 55/58/59，各 60 条上限）。先建新索引，再删旧索引。
+CREATE INDEX IF NOT EXISTS idx_spr_ai_store_vec_emb_half
     ON spring_ai_store_vector
-    USING hnsw (embedding vector_cosine_ops);
+    USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops);
+-- 旧的 float4 索引：查询已改走上面的 halfvec 表达式索引，留着只会多占一倍缓存、拖慢写入
+DROP INDEX IF EXISTS idx_spr_ai_store_vector_index;
+DROP INDEX IF EXISTS idx_spr_ai_store_vec_emb;
+-- 过滤表达式索引：按文件集 / 文档限定范围时，用它统计行数，并在小范围时先取子集再做精确 KNN
+CREATE INDEX IF NOT EXISTS idx_spr_ai_store_vec_doc
+    ON spring_ai_store_vector ((metadata->>'doc_id'));
+CREATE INDEX IF NOT EXISTS idx_spr_ai_store_vec_coll
+    ON spring_ai_store_vector ((metadata->>'collection_id'));
 
 -- ===== 父块存档（小块检索、大块生成，2026-09-18；见 docs/plans/ingestion-and-retrieval.md）=====
 -- 向量表存子块（打分排序粒度），本表存父块原文（生成上下文粒度）。
@@ -52,6 +61,8 @@ CREATE TABLE IF NOT EXISTS sa_document (
     chunk_count     INT          NOT NULL DEFAULT 0,
     status          VARCHAR(32)  NOT NULL DEFAULT 'PENDING',  -- PENDING / PROCESSING / DONE / FAILED
     error_msg       TEXT,
+    owner_user_id   VARCHAR(64),                              -- 属主用户（sys_user.id 字符串），NULL=历史数据
+    visibility      VARCHAR(16)  NOT NULL DEFAULT 'PUBLIC',   -- 可见范围：PUBLIC / PRIVATE
     created_at      TIMESTAMP    NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMP    NOT NULL DEFAULT NOW()
 );
@@ -108,6 +119,7 @@ CREATE TABLE IF NOT EXISTS sa_conversation (
     id              BIGSERIAL    PRIMARY KEY,
     conversation_id VARCHAR(64)  NOT NULL UNIQUE,
     title           VARCHAR(255) NOT NULL DEFAULT '新对话',
+    owner_user_id   VARCHAR(64),                     -- 会话归属用户（会话隔离：他人访问按 404 处理，不暴露存在性）
     created_at      TIMESTAMP    NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMP    NOT NULL DEFAULT NOW()
 );
@@ -125,6 +137,11 @@ ALTER TABLE sa_message ADD COLUMN IF NOT EXISTS citations JSONB;
 -- 人在环中：追问/决策卡片的结构化载荷（刷新页面后卡片要能重新渲染，正文文本还原不出结构）
 ALTER TABLE sa_message ADD COLUMN IF NOT EXISTS clarify JSONB;
 COMMENT ON COLUMN sa_message.clarify IS '澄清卡片结构化载荷（ClarifyRequest JSON，刷新后重渲染用）';
+
+-- 会话隔离（步骤 3a）：存量会话归属兜底到 local-admin（免登模式唯一用户），列表/读写按 owner 过滤
+ALTER TABLE sa_conversation ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(64);
+UPDATE sa_conversation SET owner_user_id = 'local-admin' WHERE owner_user_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_conversation_owner ON sa_conversation(owner_user_id, updated_at DESC);
 
 -- ===== 节点级执行日志（P7）=====
 CREATE TABLE IF NOT EXISTS sa_ingestion_task_node (
@@ -364,6 +381,8 @@ COMMENT ON COLUMN sa_agent_trace.steps IS 'AgentStep 数组（action/thought/inp
 ALTER TABLE sa_agent_trace ADD COLUMN IF NOT EXISTS trace_id VARCHAR(64);
 CREATE INDEX IF NOT EXISTS idx_sa_agent_trace_msg ON sa_agent_trace (message_id);
 COMMENT ON COLUMN sa_agent_trace.trace_id IS '本次请求的 OpenTelemetry traceId（32 位 hex，跳 OpenObserve 全链路），可空';
+-- 会话隔离（步骤 3a）：诊断按 traceId 反查会话归属（idx_agent_trace_trace_id），非归属人返回 404
+CREATE INDEX IF NOT EXISTS idx_agent_trace_trace_id ON sa_agent_trace(trace_id);
 
 -- sa_agent_trace 演进：执行指纹三元组补齐（agent 在 paradigm 列；不变量 5——指纹进 trace/缓存/eval）
 ALTER TABLE sa_agent_trace ADD COLUMN IF NOT EXISTS workflow_id VARCHAR(64);
@@ -397,12 +416,14 @@ COMMENT ON COLUMN sa_agent_session.missing_slots IS '中断时缺失槽位名数
 -- ===== 文档集合（文件集）=====
 
 CREATE TABLE IF NOT EXISTS sa_doc_collection (
-    id           BIGSERIAL    PRIMARY KEY,
-    name         VARCHAR(128) NOT NULL,
-    description  VARCHAR(512),
-    create_time  TIMESTAMP    NOT NULL DEFAULT NOW(),
-    update_time  TIMESTAMP    NOT NULL DEFAULT NOW(),
-    deleted      SMALLINT     NOT NULL DEFAULT 0
+    id            BIGSERIAL    PRIMARY KEY,
+    name          VARCHAR(128) NOT NULL,
+    description   VARCHAR(512),
+    owner_user_id VARCHAR(64),                               -- 属主用户（sys_user.id 字符串），NULL=历史数据
+    visibility    VARCHAR(16)  NOT NULL DEFAULT 'PUBLIC',    -- 可见范围：PUBLIC / PRIVATE
+    create_time   TIMESTAMP    NOT NULL DEFAULT NOW(),
+    update_time   TIMESTAMP    NOT NULL DEFAULT NOW(),
+    deleted       SMALLINT     NOT NULL DEFAULT 0
 );
 -- 名称唯一（仅未逻辑删的行）
 CREATE UNIQUE INDEX IF NOT EXISTS uk_sa_doc_collection_name
@@ -412,12 +433,47 @@ CREATE UNIQUE INDEX IF NOT EXISTS uk_sa_doc_collection_name
 ALTER TABLE sa_document ADD COLUMN IF NOT EXISTS collection_id BIGINT;
 CREATE INDEX IF NOT EXISTS idx_sa_document_collection ON sa_document (collection_id);
 
+-- ===== 可见范围 / ACL（3b-1：存量库幂等迁移 + 授权表）=====
+-- 建表已含新列时 ALTER 幂等跳过；存量行回填属主与默认公开
+ALTER TABLE sa_document ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(64);
+ALTER TABLE sa_document ADD COLUMN IF NOT EXISTS visibility VARCHAR(16) NOT NULL DEFAULT 'PUBLIC';
+UPDATE sa_document SET owner_user_id = 'local-admin' WHERE owner_user_id IS NULL;
+UPDATE sa_document SET visibility = 'PUBLIC' WHERE visibility IS NULL;
+CREATE INDEX IF NOT EXISTS idx_document_visibility ON sa_document(visibility, collection_id);
+
+ALTER TABLE sa_doc_collection ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(64);
+ALTER TABLE sa_doc_collection ADD COLUMN IF NOT EXISTS visibility VARCHAR(16) NOT NULL DEFAULT 'PUBLIC';
+UPDATE sa_doc_collection SET owner_user_id = 'local-admin' WHERE owner_user_id IS NULL;
+UPDATE sa_doc_collection SET visibility = 'PUBLIC' WHERE visibility IS NULL;
+
+-- 授权表：PRIVATE 目标（文件集 / 独立文档）对角色或用户显式放行
+CREATE TABLE IF NOT EXISTS sa_doc_acl (
+    id           BIGSERIAL    PRIMARY KEY,
+    target_type  VARCHAR(16)  NOT NULL,                     -- COLLECTION / DOCUMENT
+    target_id    VARCHAR(64)  NOT NULL,                     -- 集合 id 或 docId
+    subject_type VARCHAR(16)  NOT NULL,                     -- ROLE / USER
+    subject_id   VARCHAR(64)  NOT NULL,                     -- sys_role.id / sys_user.id 字符串
+    created_at   TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (target_type, target_id, subject_type, subject_id)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_acl_target ON sa_doc_acl(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_doc_acl_subject ON sa_doc_acl(subject_type, subject_id);
+
 COMMENT ON TABLE sa_doc_collection IS '文档集合（文件集）：用户手动建集合，文档归入集合';
 COMMENT ON COLUMN sa_doc_collection.id IS '自增主键';
 COMMENT ON COLUMN sa_doc_collection.name IS '集合名称（未逻辑删时唯一）';
 COMMENT ON COLUMN sa_doc_collection.description IS '集合描述';
 COMMENT ON COLUMN sa_doc_collection.deleted IS '逻辑删除：0-正常 1-已删除';
 COMMENT ON COLUMN sa_document.collection_id IS '所属集合 ID（NULL=独立文件）';
+COMMENT ON COLUMN sa_doc_collection.owner_user_id IS '属主用户（sys_user.id 字符串）';
+COMMENT ON COLUMN sa_doc_collection.visibility IS '可见范围：PUBLIC / PRIVATE';
+COMMENT ON COLUMN sa_document.owner_user_id IS '属主用户（sys_user.id 字符串）';
+COMMENT ON COLUMN sa_document.visibility IS '可见范围：PUBLIC / PRIVATE';
+COMMENT ON TABLE sa_doc_acl IS '文档可见范围授权：PRIVATE 目标对角色/用户的显式放行';
+COMMENT ON COLUMN sa_doc_acl.target_type IS '授权目标类型：COLLECTION / DOCUMENT';
+COMMENT ON COLUMN sa_doc_acl.target_id IS '授权目标：集合 id 或 docId';
+COMMENT ON COLUMN sa_doc_acl.subject_type IS '授权主体类型：ROLE / USER';
+COMMENT ON COLUMN sa_doc_acl.subject_id IS '授权主体：sys_role.id / sys_user.id 字符串';
 
 -- ===== 语义答案缓存（相似问题命中重放；失效靠 docver + 概率清理，无反馈机制）=====
 CREATE TABLE IF NOT EXISTS sa_cache_answer (
@@ -428,6 +484,7 @@ CREATE TABLE IF NOT EXISTS sa_cache_answer (
     citations           JSONB,                               -- 引用溯源 JSON（可为 NULL）
     paradigm            VARCHAR(32)  NOT NULL,               -- agent 范式（knowledge/...）
     docver              BIGINT       NOT NULL,               -- 写入时文档版本号；查询 WHERE 匹配，重灌自然失配
+    scope_key           VARCHAR(64)  NOT NULL DEFAULT 'all', -- 可见范围指纹（all / inc:xxx / exc:xxx）
     message_id          BIGINT,                               -- 关联 sa_message.id（未来点踩/badcase 回流挂点）
     hit_count           BIGINT       NOT NULL DEFAULT 0,     -- 语义命中次数（簇热度观测）
     create_time         TIMESTAMP    NOT NULL DEFAULT NOW(),
@@ -498,6 +555,12 @@ COMMENT ON TABLE  sa_prompt_binding IS 'Prompt 绑定（P2：活包名——装�
 -- 语义缓存增加 prompt 口径维度：改 prompt（bundle 换版本）后旧语义行不再命中
 ALTER TABLE sa_cache_answer ADD COLUMN IF NOT EXISTS prompt_hash VARCHAR(24);
 CREATE INDEX IF NOT EXISTS idx_sa_cache_ans_prompt ON sa_cache_answer (prompt_hash);
+
+-- 语义缓存增加可见范围维度：不同文档可见范围的用户按 scope_key 隔离，避免私有文档答案跨用户串命中
+ALTER TABLE sa_cache_answer ADD COLUMN IF NOT EXISTS scope_key VARCHAR(64) NOT NULL DEFAULT 'all';
+UPDATE sa_cache_answer SET scope_key = 'all' WHERE scope_key IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cache_answer_lookup
+    ON sa_cache_answer(paradigm, docver, prompt_hash, scope_key);
 
 -- 会话粘住 prompt 组合：恢复追问轮精确重建当时的 release 对（bundleId:releaseNo|...，null=无绑定）
 ALTER TABLE sa_agent_session ADD COLUMN IF NOT EXISTS prompt_releases VARCHAR(256);
@@ -573,3 +636,174 @@ COMMENT ON COLUMN sa_agent_finding.kind IS 'ROOT_CAUSE/CONSTRAINT/FIX/RISK/ANSWE
 COMMENT ON COLUMN sa_agent_finding.evidence IS '证据指针数组 [{label,value,source}]——不存全文，用时按 ref 回查';
 COMMENT ON COLUMN sa_agent_finding.status IS 'ACTIVE/SUPERSEDED（被取代）/RETRACTED（被判定为错）';
 COMMENT ON COLUMN sa_agent_finding.attempt_no IS '由第几次 attempt 产出（对应引擎会话 ops-<taskId>#<n>）';
+
+-- ===== RBAC 用户 / 角色 / 权限点（2026-12-03 鉴权改造；表结构与种子照 finance-auth 的
+--      V1__permission_framework.sql / V6__seed_users.sql / V8__role_update_permission.sql 简化）=====
+-- 权限点目录的唯一来源是本段种子（固定 id 插入、每次启动 upsert）：新增权限 = 加一行并在接口上
+-- 用 @PreAuthorize 引用；下线权限 = 删掉该行并补一条清理角色关联的 DELETE（幂等）。
+CREATE TABLE IF NOT EXISTS sys_user (
+    id            BIGSERIAL    PRIMARY KEY,
+    username      VARCHAR(64)  NOT NULL UNIQUE,
+    password_hash VARCHAR(100) NOT NULL,               -- BCrypt
+    real_name     VARCHAR(64),
+    email         VARCHAR(128),
+    phone         VARCHAR(32),
+    status        SMALLINT     NOT NULL DEFAULT 1,     -- 1 启用，0 停用
+    last_login_at TIMESTAMP,
+    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sys_role (
+    id         BIGSERIAL    PRIMARY KEY,
+    code       VARCHAR(64)  NOT NULL UNIQUE,           -- 如 ADMIN / USER
+    name       VARCHAR(128) NOT NULL,
+    builtin    SMALLINT     NOT NULL DEFAULT 0,        -- 1 内置角色，不允许删除
+    status     SMALLINT     NOT NULL DEFAULT 1,
+    created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sys_permission (
+    id          BIGSERIAL    PRIMARY KEY,
+    parent_id   BIGINT       NOT NULL DEFAULT 0,       -- 根节点为 0
+    type        VARCHAR(16)  NOT NULL,                 -- DIR 目录 / MENU 菜单 / BUTTON 按钮（接口与数据权限）
+    code        VARCHAR(128) NOT NULL UNIQUE,          -- 权限编码：模块:对象:动作，同时作为 Spring Security authority
+    name        VARCHAR(128) NOT NULL,
+    route_name  VARCHAR(64),                           -- 以下四个给前端动态菜单用
+    path        VARCHAR(255),
+    component   VARCHAR(255),
+    icon        VARCHAR(64),
+    sort        INT          NOT NULL DEFAULT 0,
+    status      SMALLINT     NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS sys_user_role (
+    id      BIGSERIAL PRIMARY KEY,
+    user_id BIGINT   NOT NULL,
+    role_id BIGINT   NOT NULL,
+    UNIQUE (user_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS sys_role_permission (
+    id            BIGSERIAL PRIMARY KEY,
+    role_id       BIGINT NOT NULL,
+    permission_id BIGINT NOT NULL,
+    UNIQUE (role_id, permission_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sys_user_role_user ON sys_user_role (user_id);
+CREATE INDEX IF NOT EXISTS idx_sys_role_perm_role ON sys_role_permission (role_id);
+COMMENT ON TABLE sys_user IS '系统用户（RBAC；密码只存 BCrypt 哈希，初始账号由 InitialAccountSeeder 首次创建）';
+COMMENT ON TABLE sys_role IS '角色（RBAC；ADMIN/USER 为内置，不可删除）';
+COMMENT ON TABLE sys_permission IS '权限点目录（RBAC；接口 @PreAuthorize 的权限码唯一来源，种子固定 id upsert）';
+COMMENT ON TABLE sys_user_role IS '用户-角色关联（一人多角色）';
+COMMENT ON TABLE sys_role_permission IS '角色-权限点关联（不建外键，种子与授权界面共同维护）';
+
+-- ===== 权限点树种子（固定 id；DIR 目录 parent_id=0 → MENU 菜单 → BUTTON 按钮）=====
+INSERT INTO sys_permission (id, parent_id, type, code, name, route_name, path, component, icon, sort, status) VALUES
+    -- 目录
+    (1,  0, 'DIR',   'chat',                      '对话台',        'Chat',        '/',                 NULL, NULL, 10, 1),
+    (2,  0, 'DIR',   'knowledge',                 '知识库',        'Knowledge',   '/admin/docs',       NULL, NULL, 20, 1),
+    (3,  0, 'DIR',   'prompt',                    'Prompt 资产',   'Prompt',      '/admin/prompt',     NULL, NULL, 30, 1),
+    (4,  0, 'DIR',   'eval',                      '评测',          'Eval',        '/admin/eval',       NULL, NULL, 40, 1),
+    (5,  0, 'DIR',   'agent',                     'Agent',         'Agent',       '/admin/agents',     NULL, NULL, 50, 1),
+    (6,  0, 'DIR',   'ops',                       '运维诊断',      'Ops',         NULL,                NULL, NULL, 60, 1),
+    (7,  0, 'DIR',   'observe',                   '可观测',        'Observe',     '/admin/observe',    NULL, NULL, 70, 1),
+    (8,  0, 'DIR',   'system',                    '系统管理',      'System',      '/admin/system/user', NULL, NULL, 90, 1),
+    -- 菜单
+    (10, 1, 'MENU',  'chat:chat',                 '对话',          'ChatChat',    '/',                 NULL, NULL, 10, 1),
+    (20, 2, 'MENU',  'knowledge:document',        '文档管理',      'KnowledgeDocument', '/admin/docs', NULL, NULL, 10, 1),
+    (21, 2, 'MENU',  'knowledge:pipeline',        '摄取流水线',    'KnowledgePipeline', NULL,          NULL, NULL, 20, 1),
+    (30, 3, 'MENU',  'prompt:template',           'Prompt 管理',   'PromptTemplate', '/admin/prompt',  NULL, NULL, 10, 1),
+    (40, 4, 'MENU',  'eval:run',                  '评测看板',      'EvalRun',     '/admin/eval',       NULL, NULL, 10, 1),
+    (41, 4, 'MENU',  'eval:badcase',              'Badcase',       'EvalBadcase', '/admin/badcase',    NULL, NULL, 20, 1),
+    (50, 5, 'MENU',  'agent:registry',            'Agent 清单',    'AgentRegistry', '/admin/agents',   NULL, NULL, 10, 1),
+    (51, 5, 'MENU',  'agent:trace',               'Agent 轨迹',    'AgentTrace',  '/admin/agent-traces', NULL, NULL, 20, 1),
+    (52, 5, 'MENU',  'agent:compare',             'Agent 对照',    'AgentCompare', '/admin/compare',   NULL, NULL, 30, 1),
+    (70, 7, 'MENU',  'observe:dashboard',         '可观测看板',    'ObserveDashboard', '/admin/observe', NULL, NULL, 10, 1),
+    (71, 7, 'MENU',  'observe:trace',             '链路查询',      'ObserveTrace', '/admin/trace',     NULL, NULL, 20, 1),
+    (72, 7, 'MENU',  'observe:console',           '控制台',        'ObserveConsole', '/admin/console', NULL, NULL, 30, 1),
+    (73, 7, 'MENU',  'observe:cache',             '缓存面板',      'ObserveCache', '/admin/cache',     NULL, NULL, 40, 1),
+    (74, 7, 'MENU',  'observe:mcp',               'MCP 调试台',    'ObserveMcp',  '/admin/mcp',        NULL, NULL, 50, 1),
+    (80, 8, 'MENU',  'system:user',               '用户管理',      'SystemUser',  '/admin/system/user', NULL, NULL, 10, 1),
+    (81, 8, 'MENU',  'system:role',               '角色管理',      'SystemRole',  '/admin/system/role', NULL, NULL, 20, 1)
+ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, type = EXCLUDED.type, code = EXCLUDED.code,
+    name = EXCLUDED.name, route_name = EXCLUDED.route_name, path = EXCLUDED.path, component = EXCLUDED.component,
+    icon = EXCLUDED.icon, sort = EXCLUDED.sort, status = EXCLUDED.status;
+
+INSERT INTO sys_permission (id, parent_id, type, code, name, route_name, path, component, icon, sort, status) VALUES
+    -- 对话
+    (100, 10, 'BUTTON', 'chat:chat:send',                 '发起 / 取消对话',            NULL, NULL, NULL, NULL, 10, 1),
+    (101, 10, 'BUTTON', 'chat:conversation:list',         '查看自己的会话与消息',        NULL, NULL, NULL, NULL, 20, 1),
+    (102, 10, 'BUTTON', 'chat:conversation:create',       '新建 / 删除自己的会话',       NULL, NULL, NULL, NULL, 30, 1),
+    (103, 10, 'BUTTON', 'chat:conversation:list-all',     '查看所有人的会话',           NULL, NULL, NULL, NULL, 40, 1),
+    (104, 10, 'BUTTON', 'chat:conversation:manage-all',   '操作任何人的会话',           NULL, NULL, NULL, NULL, 50, 1),
+    (105, 10, 'BUTTON', 'chat:feedback:submit',           '对话反馈',                   NULL, NULL, NULL, NULL, 60, 1),
+    -- 文档
+    (200, 20, 'BUTTON', 'knowledge:document:list',        '查看文档列表',               NULL, NULL, NULL, NULL, 10, 1),
+    (201, 20, 'BUTTON', 'knowledge:document:read',        '查看文档详情 / 正文 / 文件',  NULL, NULL, NULL, NULL, 20, 1),
+    (202, 20, 'BUTTON', 'knowledge:document:read-all',    '查看私有文档',               NULL, NULL, NULL, NULL, 30, 1),
+    (203, 20, 'BUTTON', 'knowledge:document:create',      '上传文档',                   NULL, NULL, NULL, NULL, 40, 1),
+    (204, 20, 'BUTTON', 'knowledge:document:delete',      '删除文档',                   NULL, NULL, NULL, NULL, 50, 1),
+    (205, 20, 'BUTTON', 'knowledge:document:assign',      '文件集 / 归集 / 可见范围',    NULL, NULL, NULL, NULL, 60, 1),
+    (206, 20, 'BUTTON', 'knowledge:task:list',            '查看摄取任务',               NULL, NULL, NULL, NULL, 70, 1),
+    -- 文件与流水线
+    (210, 2,  'BUTTON', 'knowledge:file:upload',          '文件上传',                   NULL, NULL, NULL, NULL, 30, 1),
+    (211, 2,  'BUTTON', 'knowledge:file:download',        '文件下载',                   NULL, NULL, NULL, NULL, 40, 1),
+    (212, 2,  'BUTTON', 'knowledge:file:delete',          '文件删除',                   NULL, NULL, NULL, NULL, 50, 1),
+    (220, 21, 'BUTTON', 'knowledge:pipeline:list',        '查看摄取流水线',             NULL, NULL, NULL, NULL, 10, 1),
+    (221, 21, 'BUTTON', 'knowledge:pipeline:delete',      '删除摄取流水线',             NULL, NULL, NULL, NULL, 30, 1),
+    (222, 21, 'BUTTON', 'knowledge:pipeline:create',      '创建流水线',                 NULL, NULL, NULL, NULL, 20, 1),
+    -- Prompt
+    (230, 30, 'BUTTON', 'prompt:template:list',           '查看 Prompt 资产与版本',     NULL, NULL, NULL, NULL, 10, 1),
+    (231, 30, 'BUTTON', 'prompt:template:manage',         '发布 / 回滚 / 代码同步 Prompt', NULL, NULL, NULL, NULL, 20, 1),
+    (240, 30, 'BUTTON', 'prompt:bundle:list',             '查看能力包与绑定',           NULL, NULL, NULL, NULL, 30, 1),
+    (241, 30, 'BUTTON', 'prompt:bundle:manage',           '创建 / 发布 / 绑定能力包',    NULL, NULL, NULL, NULL, 40, 1),
+    -- 评测
+    (250, 40, 'BUTTON', 'eval:run:list',                  '查看评测运行',               NULL, NULL, NULL, NULL, 10, 1),
+    (251, 40, 'BUTTON', 'eval:run:execute',               '新建 / 重跑 / 复评',          NULL, NULL, NULL, NULL, 20, 1),
+    (252, 40, 'BUTTON', 'eval:run:delete',                '删除评测运行',               NULL, NULL, NULL, NULL, 30, 1),
+    (260, 40, 'BUTTON', 'eval:dataset:list',              '查看评测数据集',             NULL, NULL, NULL, NULL, 40, 1),
+    (261, 40, 'BUTTON', 'eval:dataset:manage',            '创建 / 修改 / 导入数据集',    NULL, NULL, NULL, NULL, 50, 1),
+    (270, 41, 'BUTTON', 'eval:badcase:list',              '查看坏例与统计',             NULL, NULL, NULL, NULL, 10, 1),
+    (272, 41, 'BUTTON', 'eval:badcase:manage',            '坏例分诊 / 转正 / 删除',      NULL, NULL, NULL, NULL, 20, 1),
+    -- Agent 与诊断
+    (280, 50, 'BUTTON', 'agent:registry:list',            '查看 Agent 注册表',          NULL, NULL, NULL, NULL, 10, 1),
+    (281, 51, 'BUTTON', 'agent:trace:list-own',           '查看自己会话的轨迹',          NULL, NULL, NULL, NULL, 10, 1),
+    (282, 51, 'BUTTON', 'agent:trace:list',               '查看全部轨迹',               NULL, NULL, NULL, NULL, 20, 1),
+    (283, 52, 'BUTTON', 'agent:compare:run',              '运行 Agent 对照',            NULL, NULL, NULL, NULL, 10, 1),
+    (290, 6,  'BUTTON', 'ops:diagnose:run',               '运行诊断',                   NULL, NULL, NULL, NULL, 10, 1),
+    -- 可观测
+    (300, 70, 'BUTTON', 'observe:dashboard:view',         '查看观测看板',               NULL, NULL, NULL, NULL, 10, 1),
+    (301, 71, 'BUTTON', 'observe:link:view',              '获取 OpenObserve 链接',      NULL, NULL, NULL, NULL, 10, 1),
+    (302, 71, 'BUTTON', 'observe:account:view',           '查看 OpenObserve 账号',      NULL, NULL, NULL, NULL, 20, 1),
+    (303, 72, 'BUTTON', 'observe:console:view',           '查看控制台总览',             NULL, NULL, NULL, NULL, 10, 1),
+    (304, 73, 'BUTTON', 'observe:cache:manage',           '管理语义缓存',               NULL, NULL, NULL, NULL, 10, 1),
+    (305, 74, 'BUTTON', 'observe:mcp:call',               '调用 MCP 端点',              NULL, NULL, NULL, NULL, 10, 1),
+    (306, 74, 'BUTTON', 'observe:mcp:admin',              'MCP 调试台',                 NULL, NULL, NULL, NULL, 20, 1),
+    -- 系统
+    (310, 80, 'BUTTON', 'system:user:list',               '查看用户',                   NULL, NULL, NULL, NULL, 10, 1),
+    (311, 80, 'BUTTON', 'system:user:create',             '创建用户',                   NULL, NULL, NULL, NULL, 20, 1),
+    (312, 80, 'BUTTON', 'system:user:update',             '修改用户（姓名 / 启停）',     NULL, NULL, NULL, NULL, 30, 1),
+    (313, 80, 'BUTTON', 'system:user:reset-password',     '重置用户密码',               NULL, NULL, NULL, NULL, 40, 1),
+    (314, 80, 'BUTTON', 'system:user:delete',             '停用用户',                   NULL, NULL, NULL, NULL, 50, 1),
+    (320, 81, 'BUTTON', 'system:role:list',               '查看角色',                   NULL, NULL, NULL, NULL, 10, 1),
+    (321, 81, 'BUTTON', 'system:role:assign',             '新建角色 / 授权',            NULL, NULL, NULL, NULL, 20, 1),
+    (322, 81, 'BUTTON', 'system:role:update',             '修改 / 停用角色',            NULL, NULL, NULL, NULL, 30, 1)
+ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, type = EXCLUDED.type, code = EXCLUDED.code,
+    name = EXCLUDED.name, route_name = EXCLUDED.route_name, path = EXCLUDED.path, component = EXCLUDED.component,
+    icon = EXCLUDED.icon, sort = EXCLUDED.sort, status = EXCLUDED.status;
+
+-- 内置角色（固定 id；每次启动 upsert 回 builtin=1）
+INSERT INTO sys_role (id, code, name, builtin) VALUES (1, 'ADMIN', '管理员', 1), (2, 'USER', '普通用户', 1)
+ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, name = EXCLUDED.name, builtin = 1;
+
+-- 管理员：全部权限点（每次启动补齐新增的权限点）
+INSERT INTO sys_role_permission (role_id, permission_id)
+SELECT 1, p.id FROM sys_permission p
+WHERE NOT EXISTS (SELECT 1 FROM sys_role_permission x WHERE x.role_id = 1 AND x.permission_id = p.id);
+
+-- 普通用户出厂默认：只在该角色还没有任何授权时写入，之后由管理员维护
+INSERT INTO sys_role_permission (role_id, permission_id)
+SELECT 2, p.id FROM sys_permission p
+WHERE p.id IN (10, 100, 101, 102, 105, 200, 201, 280, 281, 290, 301, 305)
+  AND NOT EXISTS (SELECT 1 FROM sys_role_permission x WHERE x.role_id = 2);
+
+-- 显式 id 插入不会推进序列，补上，避免界面上新建角色 / 权限点时主键冲突
+SELECT setval('sys_role_id_seq', GREATEST((SELECT MAX(id) FROM sys_role), 1));
+SELECT setval('sys_permission_id_seq', GREATEST((SELECT MAX(id) FROM sys_permission), 1));

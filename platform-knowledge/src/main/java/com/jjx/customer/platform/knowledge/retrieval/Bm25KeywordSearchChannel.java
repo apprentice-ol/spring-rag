@@ -3,6 +3,7 @@ package com.jjx.customer.platform.knowledge.retrieval;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jjx.customer.platform.common.util.TextPreviews;
+import com.jjx.customer.platform.document.AccessScope;
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -133,15 +134,31 @@ public class Bm25KeywordSearchChannel implements SearchChannel {
             return emptyResult(t0);
         }
 
+        AccessScope scope = context.getAccessScope();
+        if (scope != null && scope.isNone()) {
+            return emptyResult(t0);
+        }
+        if (scope != null && scope.mode() == AccessScope.Mode.INCLUDE && scope.docIds().isEmpty()) {
+            return emptyResult(t0);
+        }
+
         // 与 SQL 版一致用改写后 query（LLM 改写保留全部语义与专有名词）
-        String query = context.getRewrittenQuery() != null
-                ? context.getRewrittenQuery() : context.getQuery();
+        String query;
+        if (context.getRewrittenQuery() != null) {
+            query = context.getRewrittenQuery();
+        } else {
+            query = context.getQuery();
+        }
         if (query == null) {
             query = "";
         }
 
-        int topK = context.getBudget() != null
-                ? context.getBudget().getRecallBudget() : context.getTopK();
+        int topK;
+        if (context.getBudget() != null) {
+            topK = context.getBudget().getRecallBudget();
+        } else {
+            topK = context.getTopK();
+        }
 
         // 拆词（整词 + 2 字滑窗，与 SQL 版共用）：空格 join 后走 Tantivy OR 语义
         QueryTermSplitter.SplitResult split = QueryTermSplitter.split(query);
@@ -181,6 +198,17 @@ public class Bm25KeywordSearchChannel implements SearchChannel {
                     .append(String.join(",", Collections.nCopies(restrictedDocIds.size(), "?")))
                     .append(")");
             sqlParams.addAll(restrictedDocIds);
+        }
+        if (scope != null && scope.mode() == AccessScope.Mode.INCLUDE) {
+            sql.append(" AND metadata->>'doc_id' IN (")
+                    .append(String.join(",", Collections.nCopies(scope.docIds().size(), "?")))
+                    .append(")");
+            sqlParams.addAll(scope.docIds());
+        } else if (scope != null && scope.mode() == AccessScope.Mode.EXCLUDE && !scope.docIds().isEmpty()) {
+            sql.append(" AND metadata->>'doc_id' NOT IN (")
+                    .append(String.join(",", Collections.nCopies(scope.docIds().size(), "?")))
+                    .append(")");
+            sqlParams.addAll(scope.docIds());
         }
         sql.append(" ORDER BY pdb.score(content) DESC LIMIT ?");
         sqlParams.add(topK);

@@ -5,7 +5,6 @@ import com.jjx.customer.platform.business.ops.workflow.OpsDiagnoseWorkflowFactor
 import com.jjx.customer.platform.config.prompt.PromptStore;
 import com.jjx.customer.platform.prompt.mapper.*;
 import com.jjx.customer.platform.prompt.service.PromptBindingService;
-import com.jjx.customer.platform.prompt.snapshot.PromptStorePromptProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 

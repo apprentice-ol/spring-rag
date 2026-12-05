@@ -84,7 +84,7 @@ public record OpsProperties(
             String levelField,
             String traceIdField,
             String serviceField,
-            String excludeServices) implements com.jjx.customer.platform.observe.openobserve.OpenObserveEndpoint {
+            String excludeServices) implements com.jjx.ai.llmobservability.backends.openobserve.OpenObserveEndpoint {
 
         /** @return 正文列名，缺省 body */
         public String messageFieldOrDefault() {
@@ -99,6 +99,17 @@ public record OpsProperties(
         /** @return 链路列名，缺省 trace_id */
         public String traceIdFieldOrDefault() {
             return traceIdField == null || traceIdField.isBlank() ? "trace_id" : traceIdField;
+        }
+
+        /**
+         * {@inheritDoc}
+         *
+         * <p>显式覆盖组件访问器：契约上查询/读取两侧都走这个方法，必须恒返回归一化值——
+         * 若保留隐式访问器，未配置时返回 null，接口 default 会被静默绕开。</p>
+         */
+        @Override
+        public String traceIdField() {
+            return traceIdFieldOrDefault();
         }
 
         /** @return 服务列名，缺省 service_name */

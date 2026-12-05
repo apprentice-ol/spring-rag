@@ -14,8 +14,14 @@ import org.springframework.core.annotation.Order;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 import reactor.core.publisher.Flux;
 
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.Reader;
+import java.io.Writer;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * {@link TelemetryStep} 注解切面：自动为标注方法开 span、摘要输入输出、记录耗时与异常，按返回类型自动分派生命周期。
@@ -49,7 +55,7 @@ public class TelemetryStepAspect implements Ordered {
         MethodSignature signature = (MethodSignature) pjp.getSignature();
         TelemetryStep traceStep = signature.getMethod().getAnnotation(TelemetryStep.class);
         String name = resolveName(traceStep.value(), pjp.getTarget());
-        Object input = Summarizer.summarizeArgs(pjp.getArgs(), paramNamesOf(signature.getMethod()));
+        Object input = stepInput(pjp.getArgs(), paramNamesOf(signature.getMethod()));
 
         // Flux 返回值且默认 STEP：延迟到首次订阅时再开 span——被分支短路/从未订阅的 Flux 不留悬空
         // span/trace，重复订阅每次各开一个。ROOT + Flux（后台任务脱钩）保持立即开。
@@ -126,6 +132,59 @@ public class TelemetryStepAspect implements Ordered {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * 步骤输入只收业务参数。Servlet 请求 / 响应、流、SSE 发射器这类基础设施对象不是业务数据，序列化也只会失败
+     * （2026-12-05 实测 {@code rag.chat} 的输入里带着一段 HttpServletResponse 的序列化报错），不进输入。
+     * Servlet 类型按包名识别：本模块不依赖 Servlet API。
+     */
+    static Object stepInput(Object[] args, String[] paramNames) {
+        if (args == null) {
+            return null;
+        }
+        List<Object> kept = new ArrayList<>();
+        List<String> keptNames = new ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            if (isInfrastructure(args[i])) {
+                continue;
+            }
+            kept.add(args[i]);
+            String name = null;
+            if (paramNames != null && i < paramNames.length) {
+                name = paramNames[i];
+            }
+            keptNames.add(name);
+        }
+        return Summarizer.summarizeArgs(kept.toArray(), keptNames.toArray(new String[0]));
+    }
+
+    private static boolean isInfrastructure(Object value) {
+        if (value == null) {
+            return false;
+        }
+        if (value instanceof InputStream || value instanceof OutputStream
+                || value instanceof Reader || value instanceof Writer
+                || value instanceof ResponseBodyEmitter) {
+            return true;
+        }
+        return isServletType(value.getClass());
+    }
+
+    /** 类本身，或它实现 / 继承的任一类型，落在 Servlet API 的包里（jakarta.servlet.*，旧容器是 javax.servlet.*）。 */
+    private static boolean isServletType(Class<?> type) {
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            String name = current.getName();
+            if (name.startsWith("jakarta.servlet.") || name.startsWith("javax.servlet.")) {
+                return true;
+            }
+            for (Class<?> iface : current.getInterfaces()) {
+                if (isServletType(iface)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private String resolveName(String prefix, Object target) {

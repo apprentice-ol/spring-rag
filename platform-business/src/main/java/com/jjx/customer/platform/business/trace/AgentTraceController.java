@@ -2,6 +2,7 @@ package com.jjx.customer.platform.business.trace;
 import com.jjx.customer.platform.business.trace.entity.AgentTraceEntity;
 
 import com.jjx.customer.platform.common.dto.PageResult;
+import com.jjx.customer.platform.delivery.message.ConversationAccessService;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -10,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 /**
  * Agent 执行轨迹查询（管理后台「Agent 轨迹」分析页用）。
@@ -18,10 +20,12 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 @RequestMapping("/agent/traces")
+@PreAuthorize("hasAuthority('agent:trace:list')")
 @RequiredArgsConstructor
 public class AgentTraceController {
 
     private final AgentTraceService agentTraceService;
+    private final ConversationAccessService conversationAccessService;
 
     /** 分页列表（可按 paradigm / question 关键词过滤）。 */
     @GetMapping
@@ -40,7 +44,10 @@ public class AgentTraceController {
 
     /** 按关联的 assistant 消息 id 查最近一条轨迹（对话页气泡「查看轨迹」用），无关联返回 null。 */
     @GetMapping("/by-message")
+    @PreAuthorize("hasAnyAuthority('agent:trace:list-own','agent:trace:list')")
     public AgentTraceEntity getByMessage(@RequestParam Long messageId) {
+        // trace:list-own 的用户只能看自己会话的消息轨迹；trace:list（管理员）放行任意消息
+        conversationAccessService.requireTraceMessageReadable(messageId);
         return agentTraceService.getByMessageId(messageId);
     }
 

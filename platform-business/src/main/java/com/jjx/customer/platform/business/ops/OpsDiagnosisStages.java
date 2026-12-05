@@ -31,24 +31,43 @@ public final class OpsDiagnosisStages {
      * @param name         英文短名：派生 Region id（{regionId} 显式传入）与 Prompt 资产 id（PROMPT_NAMESPACE/{name}）
      * @param title        中文阶段名（Prompt / 日志 / replan 裁决文案使用）
      * @param regionId     Region id（r1_investigate 等，显式声明保持既有 id 稳定）
-     * @param tools        工具 id（顺序即 Prompt 协议块的渲染顺序），本清单即执行器工具白名单。
-     *                     工具行的参数名由装配期经 {@code OpsPrompts.describeTool} 从工具 schema 渲染，
+     * @param tools        必需工具 id（顺序即 Prompt 协议块的渲染顺序），本清单即执行器工具白名单的
+     *                     必需部分。工具行的参数名由装配期经 {@code OpsPrompts.describeTool} 从工具 schema 渲染，
      *                     <b>此处不得手写</b>——历史上手写的 hint 把 schema 里的 {@code topN} 写成
      *                     {@code topK}，模型照提示传参被 schema 判为 unknown argument，白烧一整轮循环。
      * @param maxSteps     阶段内工具循环上限（Region 声明与 loopGuard 注册共用）
      * @param replanNode   replan 裁决节点 id（中间阶段），null 表示末阶段（decide 直出收尾）
      * @param outputGate   出口护栏：产出 JSON 过 schema 校验，不过则回环修正
      * @param streamThink  think 节点是否走内核流式通道逐段外发（O10）
+     * @param optionalTools 可选工具 id：schemaText 里已注册才进 Prompt 协议块与执行器白名单
+     *                      （如 OpenObserve MCP 工具在 query-enabled=false 时未注册，静默缺席不阻断启动）
      */
     public record Stage(String prefix, String name, String title, String regionId,
                         List<String> tools, int maxSteps,
-                        String replanNode, boolean outputGate, boolean streamThink) {
+                        String replanNode, boolean outputGate, boolean streamThink,
+                        List<String> optionalTools) {
+
+        /** 兼容构造：不带可选工具（全部视为无 optional）。 */
+        public Stage(String prefix, String name, String title, String regionId,
+                     List<String> tools, int maxSteps,
+                     String replanNode, boolean outputGate, boolean streamThink) {
+            this(prefix, name, title, regionId, tools, maxSteps,
+                    replanNode, outputGate, streamThink, List.of());
+        }
 
         /** 中间阶段：带 replan 三态出口（continue → 下一阶段 / adjust → 回本阶段 / escalate）。 */
         public static Stage middle(String prefix, String name, String title, String regionId,
                 List<String> tools, int maxSteps, String replanNode, boolean outputGate) {
             return new Stage(prefix, name, title, regionId, tools, maxSteps,
                     replanNode, outputGate, false);
+        }
+
+        /** 中间阶段（带可选工具）：可选工具仅在 schemaText 注册后才进协议块与白名单。 */
+        public static Stage middle(String prefix, String name, String title, String regionId,
+                List<String> tools, int maxSteps, String replanNode, boolean outputGate,
+                List<String> optionalTools) {
+            return new Stage(prefix, name, title, regionId, tools, maxSteps,
+                    replanNode, outputGate, false, optionalTools);
         }
 
         /** 末阶段：无 replan，decide 无工具调用即直答收尾。 */
@@ -83,11 +102,14 @@ public final class OpsDiagnosisStages {
         }
     }
 
-    /** 阶段 1：查日志定位（O4/O5），replan_1 三态裁决后进阶段 2。正文 = prompts/workflow/ops_diagnose_v2/investigate.md。 */
+    /** 阶段 1：查日志定位（O4/O5），replan_1 三态裁决后进阶段 2。正文 = prompts/workflow/ops_diagnose_v2/investigate.md。oo_* 为可选工具（query-enabled=false 时静默缺席）。 */
     public static final Stage INVESTIGATE = Stage.middle(
             "inv", "investigate", "查日志定位", "r1_investigate",
             List.of("get_time", "query_logs", "retrieve_knowledge"),
-            4, "replan_1", false);
+            4, "replan_1", false,
+            List.of("oo_query_trace_spans", "oo_find_slow_traces",
+                    "oo_top_error_patterns", "oo_service_health_summary",
+                    "oo_llm_usage_summary"));
 
     /** 阶段 2：生成/纠正报文（出口护栏开启：产出 JSON 过 validate_request schema），replan_2 裁决后进阶段 3。 */
     public static final Stage RESOLVE = Stage.middle(

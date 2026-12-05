@@ -14,7 +14,7 @@ import com.agentframework.definition.region.RegionLoop;
 import com.agentframework.definition.workflow.SlotType;
 import com.agentframework.definition.workflow.WorkflowBuilder;
 import com.agentframework.definition.workflow.WorkflowDefinition;
-import com.jjx.customer.platform.knowledge.tools.RetrievalTool;
+import com.jjx.customer.platform.business.knowledge.tool.RetrievalTool;
 import java.util.Map;
 
 /**

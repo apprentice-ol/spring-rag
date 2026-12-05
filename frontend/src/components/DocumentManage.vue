@@ -13,6 +13,7 @@ import {
   EditOutlined,
   FolderAddOutlined,
   SwapOutlined,
+  LockOutlined,
 } from '@ant-design/icons-vue'
 import { Modal, message } from 'ant-design-vue'
 import { uploadDocument, pageDocuments, deleteDocument, type DocumentInfo } from '../api/upload'
@@ -27,6 +28,7 @@ import { listDatasets, type EvalDataset } from '../api/eval'
 import DocPreview from './DocPreview.vue'
 import CollectionDocTable from './CollectionDocTable.vue'
 import CollectionPickerModal from './CollectionPickerModal.vue'
+import VisibilityModal from './VisibilityModal.vue'
 import { useResizableColumns, vResize } from '../composables/useResizableColumns'
 import { useDrawerWidth } from '../composables/useDrawerWidth'
 import DrawerResizer from './DrawerResizer.vue'
@@ -143,8 +145,9 @@ const columns = useResizableColumns([
   { title: '来源', dataIndex: 'sourceType', key: 'sourceType', width: 100 },
   { title: '文档/向量块', dataIndex: 'count', key: 'count', width: 110, align: 'center' as const },
   { title: '状态', dataIndex: 'status', key: 'status', width: 90, align: 'center' },
+  { title: '可见范围', dataIndex: 'visibility', key: 'visibility', width: 90, align: 'center' },
   { title: '时间', dataIndex: 'time', key: 'time', width: 165 },
-  { title: '操作', key: 'action', width: 180, fixed: 'center' as const },
+  { title: '操作', key: 'action', width: 300, fixed: 'center' as const },
 ])
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -152,6 +155,10 @@ const SOURCE_LABEL: Record<string, string> = {
   URL: '远程拉取',
   API: '接口导入',
 }
+
+// 可见范围标签（文件集 / 独立文件行共用）
+const VIS_TEXT: Record<string, string> = { PUBLIC: '公开', PRIVATE: '私有' }
+const VIS_COLOR: Record<string, string> = { PUBLIC: 'green', PRIVATE: 'orange' }
 
 let resizeObserver: ResizeObserver | undefined
 
@@ -235,10 +242,13 @@ const picked = ref<File | null>(null)
 const uploadCollectionId = ref<number | undefined>(undefined)
 /** 分块路线：false=语义感知（block-aware，默认）；true=纯文本（不保 block 元数据） */
 const plainTextRoute = ref(false)
+/** 可见范围：PUBLIC=所有登录用户可见；PRIVATE=仅上传者与被授权者（不选文件集才有独立设置） */
+const uploadVisibility = ref<'PUBLIC' | 'PRIVATE'>('PUBLIC')
 
 function openUpload() {
   picked.value = null
   uploadCollectionId.value = undefined
+  uploadVisibility.value = 'PUBLIC'
   uploadModalOpen.value = true
 }
 function beforeUpload(file: File) {
@@ -252,7 +262,7 @@ async function doUpload() {
   if (!picked.value) return
   uploading.value = true
   try {
-    const res = await uploadDocument(picked.value, uploadCollectionId.value, plainTextRoute.value)
+    const res = await uploadDocument(picked.value, uploadCollectionId.value, plainTextRoute.value, uploadVisibility.value)
     const colName = collections.value.find((c) => c.id === uploadCollectionId.value)?.name
     message.success(`已入库 ${res.chunkCount} 段${colName ? ` → ${colName}` : '（独立文件）'}（${plainTextRoute.value ? '纯文本' : '语义感知'}）`)
     picked.value = null
@@ -359,6 +369,28 @@ function openAssignOne(doc: DocumentInfo) {
 }
 async function onAssigned() {
   selectedKeys.value = []
+  await reloadAll()
+}
+
+// ── 可见范围与授权（文件集 / 独立文件行共用弹窗）──
+const visModalOpen = ref(false)
+const visTargetType = ref<'COLLECTION' | 'DOCUMENT'>('COLLECTION')
+const visTargetId = ref('')
+const visTargetName = ref('')
+
+function openVisibility(row: ColRow | DocRow) {
+  if (row._type === 'col') {
+    visTargetType.value = 'COLLECTION'
+    visTargetId.value = String(row.id)
+  } else {
+    visTargetType.value = 'DOCUMENT'
+    visTargetId.value = row.docId
+  }
+  visTargetName.value = row.name
+  visModalOpen.value = true
+}
+
+async function onVisibilitySaved() {
   await reloadAll()
 }
 
@@ -501,7 +533,7 @@ interface ErrResp {
           :row-class-name="(r: ColRow | DocRow) => (r._type === 'col' ? 'row-collection' : '')"
           :row-selection="rowSelection"
           v-model:expandedRowKeys="expandedKeys"
-          :scroll="{ x: 1000, y: tableBodyHeight }"
+          :scroll="{ x: 1300, y: tableBodyHeight }"
         >
           <template #headerCell="{ column }">
             <!-- 仅业务列渲染自定义表头；antdv 内部展开列的 title 是数组占位 ['']，
@@ -520,9 +552,13 @@ interface ErrResp {
               <template v-else-if="column.key === 'count'">
                 <span class="col-count">{{ record.docCount }} 个文档</span>
               </template>
+              <template v-else-if="column.key === 'visibility'">
+                <a-tag :color="VIS_COLOR[record.visibility] || 'default'">{{ VIS_TEXT[record.visibility] || record.visibility }}</a-tag>
+              </template>
               <template v-else-if="column.key === 'time'">{{ fmtTime(record.createTime) }}</template>
               <template v-else-if="column.key === 'action'">
                 <a-button type="link" size="small" @click="openRenameCol(record)"><EditOutlined />改名</a-button>
+                <a-button type="link" size="small" @click="openVisibility(record)"><LockOutlined />可见范围与授权</a-button>
                 <a-button type="link" size="small" danger @click="confirmDeleteCol(record)"><DeleteOutlined />删除</a-button>
               </template>
               <template v-else>—</template>
@@ -542,9 +578,13 @@ interface ErrResp {
               <template v-else-if="column.key === 'status'">
                 <a-tag :color="STATUS_COLOR[record.status] || 'default'">{{ STATUS_TEXT[record.status] || record.status }}</a-tag>
               </template>
+              <template v-else-if="column.key === 'visibility'">
+                <a-tag :color="VIS_COLOR[record.visibility] || 'default'">{{ VIS_TEXT[record.visibility] || record.visibility }}</a-tag>
+              </template>
               <template v-else-if="column.key === 'action'">
                 <a-button type="link" size="small" @click="openPreview(record)"><EyeOutlined />预览</a-button>
                 <a-button type="link" size="small" @click="openAssignOne(record)"><SwapOutlined />归集</a-button>
+                <a-button type="link" size="small" @click="openVisibility(record)"><LockOutlined />可见范围与授权</a-button>
                 <a-button type="link" size="small" danger @click="confirmDeleteDoc(record)"><DeleteOutlined />删除</a-button>
               </template>
             </template>
@@ -645,6 +685,16 @@ interface ErrResp {
       @assigned="onAssigned"
     />
 
+    <!-- 可见范围与授权弹窗（文件集 / 独立文件行共用） -->
+    <VisibilityModal
+      :open="visModalOpen"
+      :target-type="visTargetType"
+      :target-id="visTargetId"
+      :target-name="visTargetName"
+      @update:open="(v: boolean) => (visModalOpen = v)"
+      @saved="onVisibilitySaved"
+    />
+
     <!-- 上传文档 Modal -->
     <a-modal
       :open="uploadModalOpen"
@@ -692,6 +742,19 @@ interface ErrResp {
         <div class="route-desc">
           <template v-if="!plainTextRoute">保留标题/表格/段落结构，按语义边界切分（推荐）</template>
           <template v-else>忽略结构，按标题/段落边界切纯文本，不保留 block 元数据</template>
+        </div>
+
+        <div class="route-row">
+          <span class="route-label">可见范围</span>
+          <a-radio-group v-model:value="uploadVisibility" button-style="solid" size="small">
+            <a-radio-button value="PUBLIC">公开</a-radio-button>
+            <a-radio-button value="PRIVATE">私有</a-radio-button>
+          </a-radio-group>
+        </div>
+        <div class="route-desc">
+          <template v-if="uploadVisibility === 'PUBLIC'">所有登录用户都能检索和查看该文档</template>
+          <template v-else>只有你、被授权的角色 / 用户和管理员可见</template>
+          <br />上传到文件集时，文档跟随文件集的可见范围
         </div>
 
         <Transition name="fade-up">

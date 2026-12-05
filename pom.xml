@@ -23,20 +23,13 @@
         <module>platform-agent-core</module>
         <!-- LLM 观测库（自 llm-observability 仓库源码并入，包名保留 com.jjx.ai.llmobservability） -->
         <module>platform-llm-observability</module>
-        <module>platform-llm-observability-backends</module>
-        <module>platform-shared</module>
-        <module>platform-observe</module>
-        <module>platform-cache</module>
+        <module>platform-common</module>
+        <module>platform-auth</module>
         <module>platform-knowledge</module>
         <module>platform-prompt</module>
         <module>platform-ingestion</module>
-        <module>platform-storage</module>
-        <module>platform-business</module>
-        <module>platform-delivery</module>
         <module>platform-eval</module>
-        <module>platform-mcp</module>
-        <module>platform-common</module>
-        <module>platform-console</module>
+        <module>platform-business</module>
         <module>platform-bootstrap</module>
     </modules>
 
@@ -77,27 +70,7 @@
             <!-- 内部模块 -->
             <dependency>
                 <groupId>com.jjx.customer</groupId>
-                <artifactId>platform-shared</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.jjx.customer</groupId>
-                <artifactId>platform-cache</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.jjx.customer</groupId>
-                <artifactId>platform-observe</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.jjx.customer</groupId>
                 <artifactId>platform-knowledge</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.jjx.customer</groupId>
-                <artifactId>platform-storage</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -117,11 +90,6 @@
             </dependency>
             <dependency>
                 <groupId>com.jjx.customer</groupId>
-                <artifactId>platform-delivery</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.jjx.customer</groupId>
                 <artifactId>platform-eval</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -136,11 +104,6 @@
             <dependency>
                 <groupId>com.jjx.customer</groupId>
                 <artifactId>platform-llm-observability</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.jjx.customer</groupId>
-                <artifactId>platform-llm-observability-backends</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

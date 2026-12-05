@@ -19,11 +19,13 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 /** 评测数据集 / 条目 CRUD。 */
 @RestController
 @RequestMapping("/eval/datasets")
 @RequiredArgsConstructor
+@PreAuthorize("hasAuthority('eval:dataset:manage')")
 public class EvalDatasetController {
 
     private final EvalService evalService;
@@ -36,6 +38,7 @@ public class EvalDatasetController {
     }
 
     @GetMapping
+    @PreAuthorize("hasAuthority('eval:dataset:list')")
     public List<EvalDatasetEntity> list() {
         return evalService.listDatasets();
     }
@@ -61,6 +64,7 @@ public class EvalDatasetController {
     }
 
     @GetMapping("/{id}/items")
+    @PreAuthorize("hasAuthority('eval:dataset:list')")
     public List<EvalItemEntity> listItems(@PathVariable Long id) {
         return evalService.listItems(id);
     }

@@ -12,7 +12,7 @@
 
 project:
   name: springai-rag
-  description: Spring AI RAG 平台（17 模块 Maven + Vue3 前端）
+  description: Spring AI RAG 平台（10 模块 Maven + Vben 5 前端；鉴权可开关，默认免登）
 
 backend:
   # ---- 构建 ----
@@ -47,13 +47,14 @@ dependencies:
 
 frontend:
   enabled: true
-  dir: 'frontend'
+  # 2026-12-04 换为 Vben 5 轻量版（pnpm monorepo，应用在 apps/web-antd；需要 Node 22.18+ 与 pnpm 10+）
+  dir: 'frontend-vben'
   dev:
-    command: 'npm run dev'
-    port: 5173
+    command: 'pnpm dev'
+    port: 5666
   build:
-    command: 'npm run build'
-    dist: 'frontend/dist'
+    command: 'pnpm build'
+    dist: 'frontend-vben/apps/web-antd/dist'
     # dist 会被拷贝进 backend static（build-local.sh 已处理）
     copy_to: 'platform-bootstrap/src/main/resources/static'
 

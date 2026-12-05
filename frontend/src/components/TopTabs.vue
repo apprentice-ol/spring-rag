@@ -4,18 +4,47 @@ export type MainNavKey = 'chat' | 'admin'
 </script>
 
 <script setup lang="ts">
-defineProps<{ active: MainNavKey }>()
+import { computed } from 'vue'
+
+const props = withDefaults(
+  defineProps<{
+    active: MainNavKey
+    showChat?: boolean
+    showAdmin?: boolean
+    appName?: string
+  }>(),
+  {
+    showChat: true,
+    showAdmin: true,
+    appName: 'RAG Workbench',
+  },
+)
+
 const emit = defineEmits<{ select: [key: MainNavKey] }>()
 
-const tabs: { key: MainNavKey; label: string }[] = [
-  { key: 'chat', label: '对话' },
-  { key: 'admin', label: '管理' },
-]
+const visibleTabs = computed(() => {
+  const list: { key: MainNavKey; label: string }[] = []
+  if (props.showChat) {
+    list.push({ key: 'chat', label: '对话' })
+  }
+  if (props.showAdmin) {
+    list.push({ key: 'admin', label: '管理' })
+  }
+  return list
+})
+
+function onBrandClick() {
+  if (props.showChat) {
+    emit('select', 'chat')
+    return
+  }
+  emit('select', 'admin')
+}
 </script>
 
 <template>
   <div class="top-tabs">
-    <button class="brand" title="RAG Workbench" @click="emit('select', 'chat')">
+    <button class="brand" :title="props.appName" @click="onBrandClick">
       <!-- 签名标志：对角引用括号 + 圆点（检索证据 → 回答带出处） -->
       <span class="brand-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -24,14 +53,14 @@ const tabs: { key: MainNavKey; label: string }[] = [
           <circle cx="12" cy="12" r="2.5" fill="currentColor" />
         </svg>
       </span>
-      <span class="brand-name">RAG Workbench</span>
+      <span class="brand-name">{{ props.appName }}</span>
     </button>
     <nav class="tabs">
       <button
-        v-for="t in tabs"
+        v-for="t in visibleTabs"
         :key="t.key"
         class="tab"
-        :class="{ active: active === t.key }"
+        :class="{ active: props.active === t.key }"
         @click="emit('select', t.key)"
       >{{ t.label }}</button>
     </nav>

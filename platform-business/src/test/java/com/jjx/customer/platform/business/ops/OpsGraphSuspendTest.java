@@ -73,7 +73,16 @@ class OpsGraphSuspendTest {
 
             @Override
             public com.agentframework.definition.tool.ToolSchema schema() {
-                return com.agentframework.definition.tool.ToolSchema.noArgs(id(), "查日志（测试替身）");
+                // 参数面必须与真品 QueryLogsTool 对齐：LogBackfill 的关键字查会带
+                // keyword/start/end/limit，零参 schema 会让查询先被参数校验拒绝——
+                // 旧代码把这种"技术性失败"粉饰成"未命中"，本测试靠那个 bug 过关；
+                // 失败如实上浮后（2026-10-14），替身必须真实模拟"查了但没命中"。
+                return com.agentframework.definition.tool.ToolSchema.of(id(), "查日志（测试替身）",
+                        com.agentframework.definition.tool.ToolParameter.of("trace_id", "string"),
+                        com.agentframework.definition.tool.ToolParameter.of("start", "string"),
+                        com.agentframework.definition.tool.ToolParameter.of("end", "string"),
+                        com.agentframework.definition.tool.ToolParameter.of("keyword", "string"),
+                        com.agentframework.definition.tool.ToolParameter.of("limit", "number"));
             }
 
             @Override

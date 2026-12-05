@@ -106,6 +106,7 @@ public class PromptBundleService {
                 .map(com.jjx.customer.platform.prompt.entity.PromptBindingEntity::getAgentType)
                 .toList();
         if (!boundAgents.isEmpty()) {
+            log.warn("尝试删除包「{}」，但仍有绑定: {}", b.getName(), boundAgents);
             throw new ClientException("包「" + b.getName() + "」仍被绑定，请先解绑: " + String.join("、", boundAgents));
         }
         int releases = releaseMapper.delete(new LambdaQueryWrapper<PromptBundleReleaseEntity>()

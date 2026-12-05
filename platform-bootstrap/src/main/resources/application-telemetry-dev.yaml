@@ -55,17 +55,46 @@ telemetry:
 
   # ---------------------------------------------------------------
   # 4. （已移除 Langfuse：服务器不部署，OTLP trace 只发 OpenObserve）
+  #    属性 key 兼容映射随之关掉：映射出的 langfuse.observation.* 与 customer_platform_step.*
+  #    是同一份值的副本，留着只会让每个 span 的属性翻倍（同 application-telemetry.yaml 第 4 段说明）。
   # ---------------------------------------------------------------
+  langfuse:
+    attribute-mapping:
+      enabled: false
 
   # ---------------------------------------------------------------
   # 5. Spring AI 内容捕获（telemetry.springai.* 桥接到 spring.ai.chat.observations.*）
+  #    collapse-model-call-spans：一次模型调用只留 chat {model} 一层 span——Spring AI 的外层包装
+  #    （ChatClient、Advisor）和模型自己的 HTTP 请求不再各占一层（2026-12-05）。
   # ---------------------------------------------------------------
   springai:
     log-prompt: true
     log-completion: true
+    collapse-model-call-spans: true
 
   # ---------------------------------------------------------------
   # 6. LLM 成本估算（telemetry.pricing.*，2026-10-12）——同 application-telemetry.yaml 第 6 段说明
   # ---------------------------------------------------------------
   pricing:
     enabled: true
+
+  # ---------------------------------------------------------------
+  # trace 的采集范围（telemetry.tracing.http-roots）——同 application-telemetry.yaml 第 7 段说明：
+  # 只有列出的 HTTP 入口会新开一条 trace；不要往里加 GET（共用 collector 的 drop-noise 规则会丢掉 GET 的入口 span）。
+  # ---------------------------------------------------------------
+  tracing:
+    http-roots:
+      - POST /chat/stream          # 知识问答（检索 → 精排 → 生成）
+      - POST /mcp                  # MCP 工具调用，以及后台的工具试调 /mcp/admin/call
+      - POST /docs/upload          # 文档入库（同步）
+      - POST /docs/upload-async    # 文档入库（异步）
+      - POST /eval/runs            # 评测：发起运行、重试、单项重评
+      - POST /eval/badcases/       # bad case 的候选检索与答案起草
+      - POST /diagnose/trace       # 诊断
+
+# 框架自带观测的取舍——同 application-telemetry.yaml 第 8 段说明（Spring Security 鉴权观测、定时任务观测按名字前缀关闭）
+management:
+  observations:
+    enable:
+      spring.security: false
+      tasks: false

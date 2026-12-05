@@ -17,7 +17,7 @@ import com.jjx.customer.platform.business.trace.model.TraceView;
 import com.jjx.customer.platform.knowledge.retrieval.RetrievedChunk;
 import com.jjx.customer.platform.knowledge.retrieval.SearchChannelType;
 import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
-import com.jjx.customer.platform.knowledge.tools.RetrievalTool;
+import com.jjx.customer.platform.business.knowledge.tool.RetrievalTool;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;

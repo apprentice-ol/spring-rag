@@ -7,7 +7,7 @@ import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.jjx.customer.platform.common.mybatis.JsonbTypeHandler;
-import com.jjx.customer.platform.observe.support.LocalDateTimeTzSerializer;
+import com.jjx.customer.platform.common.util.LocalDateTimeTzSerializer;
 import java.time.LocalDateTime;
 import lombok.Data;
 

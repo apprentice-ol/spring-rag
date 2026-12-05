@@ -2,10 +2,11 @@ package com.jjx.customer.platform.knowledge.retrieval;
 import com.jjx.customer.platform.cache.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.jjx.customer.platform.knowledge.retrieval.MultiChannelRetrievalEngine;
-import com.jjx.customer.platform.knowledge.retrieval.RetrievalEngine;
-import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
+import com.jjx.customer.platform.document.AccessScope;
+import com.jjx.customer.platform.document.DocumentAccessResolver;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
@@ -36,6 +37,7 @@ public class CachingRetrievalEngine implements RetrievalEngine {
     private final DocumentVersionStamp docver;
     private final FrequencyTracker frequencyTracker;
     private final CacheFrequencyPolicy frequencyPolicy;
+    private final ObjectProvider<DocumentAccessResolver> accessResolverProvider;
 
     public CachingRetrievalEngine(MultiChannelRetrievalEngine delegate,
                                   CacheStore cacheStore,
@@ -44,6 +46,19 @@ public class CachingRetrievalEngine implements RetrievalEngine {
                                   DocumentVersionStamp docver,
                                   FrequencyTracker frequencyTracker,
                                   CacheFrequencyPolicy frequencyPolicy) {
+        this(delegate, cacheStore, cacheProperties, objectMapper, docver,
+                frequencyTracker, frequencyPolicy, null);
+    }
+
+    @Autowired
+    public CachingRetrievalEngine(MultiChannelRetrievalEngine delegate,
+                                  CacheStore cacheStore,
+                                  CacheProperties cacheProperties,
+                                  ObjectMapper objectMapper,
+                                  DocumentVersionStamp docver,
+                                  FrequencyTracker frequencyTracker,
+                                  CacheFrequencyPolicy frequencyPolicy,
+                                  ObjectProvider<DocumentAccessResolver> accessResolverProvider) {
         this.delegate = delegate;
         this.cacheStore = cacheStore;
         this.cacheProperties = cacheProperties;
@@ -51,16 +66,39 @@ public class CachingRetrievalEngine implements RetrievalEngine {
         this.docver = docver;
         this.frequencyTracker = frequencyTracker;
         this.frequencyPolicy = frequencyPolicy;
+        this.accessResolverProvider = accessResolverProvider;
     }
 
     @Override
     public MultiChannelRetrievalEngine.RetrievalResult retrieve(SearchContext context) {
+        // 先于缓存键计算解析当前用户的文档可见范围，确保不同范围的用户不串用检索缓存
+        AccessScope scope = context.getAccessScope();
+        if (scope == null) {
+            DocumentAccessResolver resolver = null;
+            if (accessResolverProvider != null) {
+                resolver = accessResolverProvider.getIfAvailable();
+            }
+            if (resolver != null) {
+                scope = resolver.resolveCurrentUserScope();
+            } else {
+                scope = AccessScope.all();
+            }
+            context.setAccessScope(scope);
+        }
+        if (scope.isNone()) {
+            return MultiChannelRetrievalEngine.RetrievalResult.empty();
+        }
+
         CacheProperties.Layer layer = cacheProperties.getRetrieval();
         if (!cacheProperties.isEnabled() || !layer.isEnabled()) {
             return delegate.retrieve(context);
         }
-        String collectionKey = context.getCollectionId() == null
-                ? DocumentVersionStamp.ALL_COLLECTIONS : String.valueOf(context.getCollectionId());
+        String collectionKey;
+        if (context.getCollectionId() == null) {
+            collectionKey = DocumentVersionStamp.ALL_COLLECTIONS;
+        } else {
+            collectionKey = String.valueOf(context.getCollectionId());
+        }
         long version = docver.current(collectionKey);
         if (version < 0) {
             // Redis 不可用：不读不写，整体旁路

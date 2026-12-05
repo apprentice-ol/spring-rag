@@ -19,9 +19,9 @@ services:
       POSTGRES_DB: springai_rag
       POSTGRES_USER: ${POSTGRES_USER:-postgres}           # 账号密码从 .env 注入（服务器 .env 需同步）
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    # 宿主端口映射已移除（容器间通信用服务名 postgres:5432）；服务器已有 PG 占 5432 时不冲突。
-    # 需要宿主机访问（Navicat 运维）时取消下行注释并视冲突改端口：
-    # ports: ["5433:5432"]
+    # 宿主端口映射：容器间通信用服务名 postgres:5432；宿主侧仅绑 5433（服务器安全组未放行 5433，
+    # 外部访问须走 SSH 隧道 ssh -L 5433:localhost:5433 <user>@<SERVER_IP>，IDEA 连 localhost:5433）。
+    ports: ["5433:5432"]
     volumes:
       - pg-data:/var/lib/postgresql/data
     healthcheck:
@@ -80,6 +80,8 @@ services:
       context: .
       dockerfile: docker/app/Dockerfile
     container_name: rag-app
+    # 优雅停机窗口：docker stop 默认 10s 不够 SSE drain，放宽到 60s（与基础 compose 同口径）
+    stop_grace_period: 60s
     logging:
       driver: json-file
       options:
@@ -151,6 +153,21 @@ services:
       RAG_SEARCH_CHANNELS_KEYWORD_MODE: bm25
       # ---- VLM 图片描述（图片块入库时生成 description，否则图片不可检索）----
       RAG_VLM_ENABLED: "true"
+      # ---- 平台鉴权（默认关闭；真实值放服务器 .env）----
+      # 开启：RAG_AUTH_ENABLED=true + 固定 JWT 密钥 + 管理员/普通用户密码；密码为空 = 该账号禁止登录
+      RAG_AUTH_ENABLED: ${RAG_AUTH_ENABLED:-false}
+      RAG_AUTH_JWT_SECRET: ${RAG_AUTH_JWT_SECRET:-}
+      RAG_AUTH_TOKEN_TTL_MINUTES: "${RAG_AUTH_TOKEN_TTL_MINUTES:-720}"
+      RAG_AUTH_ADMIN_USERNAME: ${RAG_AUTH_ADMIN_USERNAME:-admin}
+      RAG_AUTH_ADMIN_PASSWORD: ${RAG_AUTH_ADMIN_PASSWORD:-}
+      RAG_AUTH_USER_USERNAME: ${RAG_AUTH_USER_USERNAME:-user}
+      RAG_AUTH_USER_PASSWORD: ${RAG_AUTH_USER_PASSWORD:-}
+      # 登录页默认填写普通用户账号密码（内部 / 演示环境开 true；能打开登录页的人都能看到这组凭据）
+      RAG_AUTH_LOGIN_PREFILL: ${RAG_AUTH_LOGIN_PREFILL:-false}
+      # ---- MCP Server API Key（默认空 = 不鉴权；配置后 /api/rag/mcp 须带 X-API-Key 或 Bearer）----
+      MCP_SERVER_API_KEY: ${MCP_SERVER_API_KEY:-}
+      # API Key 服务身份是否可调 OpenObserve 诊断工具（oo_*），默认否
+      MCP_SERVER_API_KEY_OBSERVABILITY_TOOLS: ${MCP_SERVER_API_KEY_OBSERVABILITY_TOOLS:-false}
     ports: ["${APP_PORT:-9081}:9081"]
     restart: unless-stopped
     mem_limit: 1200m   # 防堆外/元空间失控拖垮 4G 全机（JVM 参数 + 余量；超限由 restart 拉起）

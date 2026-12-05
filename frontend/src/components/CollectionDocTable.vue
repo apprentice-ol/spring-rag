@@ -85,6 +85,7 @@ const columns = useResizableColumns([
   {title: '类型', dataIndex: 'mimeType', key: 'mimeType', width: 140, ellipsis: true},
   {title: '向量块', dataIndex: 'chunkCount', key: 'chunkCount', width: 70},
   {title: '状态', dataIndex: 'status', key: 'status', width: 80},
+  {title: '可见范围', key: 'visibility', width: 90, align: 'center'},
   {title: '操作', key: 'action', width: 140},
 ])
 </script>
@@ -106,7 +107,7 @@ const columns = useResizableColumns([
         pageSizeOptions: ['10', '20', '50'],
         showTotal: (t: number) => `共 ${t} 个`,
       }"
-        :scroll="{ x: 620 }"
+        :scroll="{ x: 680 }"
     >
       <template #headerCell="{ column }">
         <span v-if="typeof column.title === 'string' && !column.sorter" class="th-cell" v-resize:[column.key]="columns">{{ column.title }}</span>
@@ -122,6 +123,9 @@ const columns = useResizableColumns([
               STATUS_TEXT[record.status] || record.status
             }}
           </a-tag>
+        </template>
+        <template v-else-if="column.key === 'visibility'">
+          <span class="vis-follow">跟随文件集</span>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-button type="link" size="small" @click="emit('preview', record)">
@@ -154,6 +158,12 @@ const columns = useResizableColumns([
 .doc-name-icon {
   color: var(--color-ink-tertiary);
   font-size: 13px;
+}
+
+/* 可见范围列：集合内文档跟随文件集设置，固定只读文案 */
+.vis-follow {
+  font-size: 12px;
+  color: var(--color-ink-tertiary);
 }
 
 .doc-name:hover {

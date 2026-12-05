@@ -13,10 +13,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Slf4j
 @Service
@@ -79,6 +82,25 @@ public class AgentTraceServiceImpl implements AgentTraceService {
             traceIds.putIfAbsent(row.getMessageId(), row.getTraceId());
         }
         return traceIds;
+    }
+
+    @Override
+    public List<String> findConversationIdsByTraceId(String traceId) {
+        if (traceId == null || traceId.isBlank()) {
+            return List.of();
+        }
+        List<AgentTraceEntity> rows = agentTraceMapper.selectList(
+                new LambdaQueryWrapper<AgentTraceEntity>()
+                        .select(AgentTraceEntity::getConversationId)
+                        .eq(AgentTraceEntity::getTraceId, traceId)
+                        .isNotNull(AgentTraceEntity::getConversationId));
+        Set<String> conversationIds = new LinkedHashSet<>();
+        for (AgentTraceEntity row : rows) {
+            if (StringUtils.hasText(row.getConversationId())) {
+                conversationIds.add(row.getConversationId());
+            }
+        }
+        return new ArrayList<>(conversationIds);
     }
 
     @Override

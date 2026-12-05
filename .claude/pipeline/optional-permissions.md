@@ -13,7 +13,7 @@
 | `Bash(bash scripts/build-local.sh)` / `… --package` | 构建 / 打部署包 |
 
 > **为什么不用 `docker compose *` 宽通配**：会连 `down -v`（删数据卷）一起免确认。
-> **为什么按完整前缀写**：compose 已移入 `docker/`，命令固定带 `--project-directory .`（见 CLAUDE.md「仓库目录约定」）。
+> **为什么按完整前缀写**：compose 已移入 `docker/`，命令固定带 `--project-directory .`（见 AGENTS.md「仓库目录约定」）。
 
 ## 已清理（2026-10-11 启用时执行）
 

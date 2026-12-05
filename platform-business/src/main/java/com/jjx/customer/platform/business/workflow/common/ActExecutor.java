@@ -12,7 +12,9 @@ import com.agentframework.engine.toolexecutor.*;
 import com.agentframework.engine.workflowruntime.NodeExecutor;
 import com.agentframework.runtime.session.Message;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.jjx.customer.platform.common.util.JsonSchemaValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -299,8 +301,8 @@ public class ActExecutor implements NodeExecutor {
             return List.of();
         }
         try {
-            com.fasterxml.jackson.databind.JsonNode payload = objectMapper.readTree(json);
-            return com.jjx.customer.platform.common.util.JsonSchemaValidator.validate(schema, payload);
+            JsonNode payload = objectMapper.readTree(json);
+            return JsonSchemaValidator.validate(schema, payload);
         } catch (Exception e) {
             return List.of("产出中的 JSON 代码块无法解析：" + e.getMessage());
         }

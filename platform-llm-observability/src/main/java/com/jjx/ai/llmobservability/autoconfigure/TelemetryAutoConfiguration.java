@@ -9,6 +9,7 @@ import com.jjx.ai.llmobservability.observation.exporter.*;
 import com.jjx.ai.llmobservability.observation.filter.TelemetryFilter;
 import com.jjx.ai.llmobservability.observation.filter.TelemetryFilterChain;
 import com.jjx.ai.llmobservability.observation.llm.GenAiLlmTraceHandler;
+import com.jjx.ai.llmobservability.observation.llm.LlmPricing;
 import com.jjx.ai.llmobservability.observation.llm.LlmTraceHandler;
 import com.jjx.ai.llmobservability.observation.processor.ObservationProcessor;
 import com.jjx.ai.llmobservability.observation.filter.TelemetryFilterSupport;
@@ -152,7 +153,8 @@ public class TelemetryAutoConfiguration {
                     + " + actuator 自动装配）——openTrace/kind=ROOT 降级 noop，不会产生独立 trace");
             otel = OpenTelemetry.noop();
         }
-        return new TelemetryTemplate(registry, otel, pipeline, properties.getTracerName());
+        return new TelemetryTemplate(registry, otel, pipeline, properties.getTracerName(),
+                new LlmPricing(properties.getPricing()));
     }
 
     /** {@code @TelemetryConversation} 切面（入口对话上下文）。 */

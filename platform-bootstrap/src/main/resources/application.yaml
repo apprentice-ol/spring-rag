@@ -2,8 +2,16 @@ server:
   port: 9081
   servlet:
     context-path: /api/rag
+  # 优雅停机：web 容器先停接新请求、等存量请求排空。SSE 流由 StreamShutdownDrain 在
+  # ContextClosedEvent（先于 web drain）按取消路径主动收尾（dispose LLM 流 + 部分回答落库），
+  # 滚动重启不会被硬切成半截回答。多实例部署前置件（盘点 gap#3）。
+  shutdown: graceful
 
 spring:
+  lifecycle:
+    # 优雅停机各阶段（含 web server drain）超时兜底：SSE 单流最长 5 分钟，这里取「多数流 30s 内可收尾」，
+    # 超时未排空的请求强断（StreamShutdownDrain 已先行落库，强断不丢已生成内容）
+    timeout-per-shutdown-phase: 30s
   # 本地直接跑 app 时自动读项目根 .env（容器部署由 compose 注入环境变量，.env 不存在则 optional 跳过）。
   # .env 格式与 properties 兼容（KEY=VALUE）；docker compose 也读同一份 .env，三方共用。
   config:
@@ -67,6 +75,15 @@ spring:
         repository:
           jdbc:
             initialize-schema: always  # DatabaseInitializationMode 枚举：always/embedded/never（非 boolean）
+    mcp:
+      server:
+        enabled: true
+        name: customer-platform-mcp
+        version: 1.0.0
+        type: SYNC
+        protocol: STREAMABLE
+        streamable-http:
+          mcp-endpoint: /mcp
 
 # 阶段 3 启用（异步入库）；阶段 0 可忽略
 rocketmq:
@@ -77,6 +94,20 @@ rocketmq:
 
 # 项目自有配置（可观测性配置已移至 application-telemetry.yaml）
 rag:
+  # 平台鉴权（最小可开关；JwtTokenService HS256 + PlatformAuthFilter）
+  # 默认免登（enabled=false 时过滤器自动注入 local-admin principal，业务代码无感知）；
+  # 生产开启：RAG_AUTH_ENABLED=true + RAG_AUTH_JWT_SECRET=<32 字节以上随机串>，密码经环境变量注入，
+  # 配置文件里绝不落真实密码。密码为空 = 对应账号禁用登录（防空密码登录）。
+  auth:
+    enabled: ${RAG_AUTH_ENABLED:false}
+    jwt-secret: ${RAG_AUTH_JWT_SECRET:}
+    token-ttl-minutes: ${RAG_AUTH_TOKEN_TTL_MINUTES:720}
+    admin-username: ${RAG_AUTH_ADMIN_USERNAME:admin}
+    admin-password: ${RAG_AUTH_ADMIN_PASSWORD:}
+    user-username: ${RAG_AUTH_USER_USERNAME:user}
+    user-password: ${RAG_AUTH_USER_PASSWORD:}
+    # 登录页默认填写普通用户账号密码（内部 / 演示环境）：true 时 /system/bootstrap 下发上面这组普通用户账号密码
+    login-prefill: ${RAG_AUTH_LOGIN_PREFILL:false}
   mq:
     type: rocketmq            # rocketmq | redis（切换 MQ 实现；redis 走 RedisStreamMqProducer + RedisStreamIngestionConsumer）
     topic: ingestion          # RocketMQ topic / Redis stream 默认名
@@ -290,8 +321,8 @@ logging:
 ops:
   openobserve:
     url: ${OPENOBSERVE_URL:http://localhost:5080/api/default}
-    username: ${OO_USERNAME:admin@dev.local}
-    password: ${OO_PASSWORD:DevOnly@Local}
+    username: ${OO_USERNAME:${ZO_ROOT_USER_EMAIL:admin@dev.local}}
+    password: ${OO_PASSWORD:${ZO_ROOT_USER_PASSWORD:DevOnly@Local}}
     stream: springai_rag_logs
     trace-stream: default
     lookback-days: 7
@@ -328,3 +359,12 @@ ops:
 jdbc:
   includes:
     - QUERY
+
+# MCP Server 可选 API Key 鉴权（默认空 = 本地开发直接放行；生产通过 MCP_SERVER_API_KEY 开启）
+mcp:
+  server:
+    api-key: ${MCP_SERVER_API_KEY:}
+    # API Key 服务身份默认只有 observe:mcp:call：能调 knowledge_* 工具（只见公开文档），调不了 oo_* 诊断工具
+    # （查全体用户的日志与链路，外部调用要有 observe:dashboard:view）。确实要让持 Key 的外部诊断 Agent 查日志与链路时，
+    # 显式设为 true，服务身份才会多出 observe:dashboard:view
+    api-key-observability-tools: ${MCP_SERVER_API_KEY_OBSERVABILITY_TOOLS:false}

@@ -24,8 +24,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -f "$ROOT/.env" ]; then
   set -a
+  # 只 source 合法的 KEY=VALUE 行：.env 里混有 Spring 专用点号 key（rag.mq.type=redis），
+  # 整文件 source 会把点号 key 当命令执行而炸（2026-10-12 踩坑）
   # shellcheck disable=SC1091
-  . "$ROOT/.env"
+  . <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ROOT/.env")
   set +a
 fi
 

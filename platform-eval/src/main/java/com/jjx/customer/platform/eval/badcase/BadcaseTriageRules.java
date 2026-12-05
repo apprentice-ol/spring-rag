@@ -7,7 +7,7 @@ import com.jjx.customer.platform.intent.IntentResult;
 /**
  * bad case 归因规则：从证据快照推导疑似失败环节（{@link TriageStage}），人工确认兜底。
  *
- * <p>纯函数、无依赖（证据取数在 {@link EvidenceExtractor}），规则序即优先级——
+ * <p>纯函数、无依赖（证据取数在 {@link BadcaseEvidenceProvider}），规则序即优先级——
  * 越靠前的环节越"上游"，先错先归因（意图没走检索时，讨论召回率没有意义）。</p>
  */
 public final class BadcaseTriageRules {

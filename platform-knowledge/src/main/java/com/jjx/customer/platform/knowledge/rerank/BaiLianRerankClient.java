@@ -130,7 +130,13 @@ public class BaiLianRerankClient implements RerankClient {
         // 候选不足 topN 时仍需走精排打分：min-relevance-score 相关度下限过滤依赖 API 真实分数，
         // 直接返回会让弱相关块（如无标点长查询下关键词通道整篇文档路由带进来的块）未过滤即进 LLM 上下文，
         // 且顺序退化为融合序（关键词通道同分 → chunk_index 序，可能把次相关块排前）。
-        return doRerank(query, deduped, Math.min(topN, deduped.size()));
+        RerankOutcome outcome = doRerank(query, deduped, Math.min(topN, deduped.size()));
+        // 用量与费用落当前 rag.rerank.call span（分批的已跨批求和，只记一次）；
+        // 全部降级批次的用量按 0，没有任何真实用量时不写属性（避免 OpenObserve 面板出现假数据）
+        if (outcome.inputTokens() + outcome.outputTokens() > 0) {
+            obsTemplate.usage(model, outcome.inputTokens(), outcome.outputTokens());
+        }
+        return outcome.chunks();
     }
 
     /**
@@ -144,24 +150,50 @@ public class BaiLianRerankClient implements RerankClient {
      * <p>实测（1954 燃烧三要素，109 候选）：一次喂 47k 字符 → 期望文档 0.2822（被砍）、全池仅 6 条过阈值；
      * 分 12 条一批 → 期望文档 0.3857（过阈值）、全池 60 条过阈值。</p>
      */
-    private List<RetrievedChunk> doRerank(String query, List<RetrievedChunk> candidates, int topN) {
+    private RerankOutcome doRerank(String query, List<RetrievedChunk> candidates, int topN) {
         if (batchSize <= 0 || candidates.size() <= batchSize) {
-            return doRerankBatch(query, candidates, topN);
+            BatchResult single = doRerankBatch(query, candidates, topN);
+            return new RerankOutcome(single.chunks(), single.inputTokens(), single.outputTokens());
         }
         List<RetrievedChunk> merged = new ArrayList<>(candidates.size());
+        int inputSum = 0;
+        int outputSum = 0;
         for (int from = 0; from < candidates.size(); from += batchSize) {
             List<RetrievedChunk> batch = candidates.subList(from,
                     Math.min(from + batchSize, candidates.size()));
-            merged.addAll(doRerankBatch(query, batch, batch.size()));
+            BatchResult batchResult = doRerankBatch(query, batch, batch.size());
+            merged.addAll(batchResult.chunks());
+            inputSum += batchResult.inputTokens();
+            outputSum += batchResult.outputTokens();
         }
         merged.sort((a, b) -> Double.compare(
                 b.getScore() == null ? 0.0 : b.getScore(),
                 a.getScore() == null ? 0.0 : a.getScore()));
-        return merged.size() <= topN ? merged : new ArrayList<>(merged.subList(0, topN));
+        List<RetrievedChunk> top;
+        if (merged.size() <= topN) {
+            top = merged;
+        } else {
+            top = new ArrayList<>(merged.subList(0, topN));
+        }
+        return new RerankOutcome(top, inputSum, outputSum);
     }
 
-    /** 单批精排（原 doRerank 逻辑，一批一次 HTTP）。 */
-    private List<RetrievedChunk> doRerankBatch(String query, List<RetrievedChunk> candidates, int topN) {
+    /** 单批精排结果：结果列表 + 该批 API 返回的 token 用量（HTTP 失败 / 响应缺 output 的降级批按 0） */
+    private record BatchResult(List<RetrievedChunk> chunks, int inputTokens, int outputTokens) {
+    }
+
+    /** 跨批合并后的精排结果：topN 列表 + 全部批次的 token 用量合计 */
+    private record RerankOutcome(List<RetrievedChunk> chunks, int inputTokens, int outputTokens) {
+    }
+
+    /**
+     * 单批精排（一批一次 HTTP），顺带解析响应顶层的 usage（缺失/类型不对按 0，不影响精排结果）。
+     *
+     * <p>真实响应形态（2026-12 最小请求实测）：顶层 output / request_id / usage，
+     * 其中 usage 只有 {@code {"total_tokens": N}}——rerank 只按输入计费，total 全算输入；
+     * 兼容 OpenAI 形态 prompt_tokens/completion_tokens 与 input_tokens/output_tokens。</p>
+     */
+    private BatchResult doRerankBatch(String query, List<RetrievedChunk> candidates, int topN) {
         JsonObject reqBody = new JsonObject();
         reqBody.addProperty("model", model);
 
@@ -191,18 +223,58 @@ public class BaiLianRerankClient implements RerankClient {
             if (!response.isSuccessful()) {
                 String body = response.body() != null ? response.body().string() : "";
                 log.warn("[BaiLianRerank] 请求失败: status={}, body={}", response.code(), body);
-                // fallback: 直接截取前 topN（拷贝而非 subList 视图，避免上游改动联动）
-                return fallback(candidates, topN);
+                // fallback: 直接截取前 topN（拷贝而非 subList 视图，避免上游改动联动）；失败批用量按 0
+                return new BatchResult(fallback(candidates, topN), 0, 0);
             }
 
             String respBody = response.body() != null ? response.body().string() : "";
             JsonObject respJson = gson.fromJson(respBody, JsonObject.class);
 
-            return parseResponse(respJson, candidates, topN);
+            // 只有响应形态完整（有 output.results）的批次才认它的 usage：
+            // 缺 output 的降级批按 0，与 fallback 的判定同源，避免"降级了却记了真实用量"的错账。
+            int inputTokens = 0;
+            int outputTokens = 0;
+            boolean responseShaped = respJson != null && respJson.has("output")
+                    && respJson.get("output").isJsonObject()
+                    && respJson.getAsJsonObject("output").has("results");
+            if (responseShaped) {
+                JsonObject usage = null;
+                if (respJson.has("usage") && respJson.get("usage").isJsonObject()) {
+                    usage = respJson.getAsJsonObject("usage");
+                }
+                inputTokens = usageInt(usage, "prompt_tokens");
+                if (inputTokens <= 0) {
+                    inputTokens = usageInt(usage, "input_tokens");
+                }
+                if (inputTokens <= 0) {
+                    // 百炼 rerank 真实 usage 只有 total_tokens：只按输入计费，全部算输入。
+                    // 不兜这一层 input+output 恒为 0，用量与费用属性从不落 span（面板费用恒 0）
+                    inputTokens = usageInt(usage, "total_tokens");
+                }
+                outputTokens = usageInt(usage, "completion_tokens");
+                if (outputTokens <= 0) {
+                    outputTokens = usageInt(usage, "output_tokens");
+                }
+            }
+
+            List<RetrievedChunk> chunks = parseResponse(respJson, candidates, topN);
+            return new BatchResult(chunks, inputTokens, outputTokens);
         } catch (IOException e) {
             log.error("[BaiLianRerank] 请求异常", e);
-            return fallback(candidates, topN);
+            return new BatchResult(fallback(candidates, topN), 0, 0);
         }
+    }
+
+    /** usage 整数字段容错读取：缺失 / null / 非数值按 0（负值夹到 0），解析用量绝不影响精排。 */
+    private static int usageInt(JsonObject usage, String field) {
+        if (usage == null || !usage.has(field)) {
+            return 0;
+        }
+        JsonElement value = usage.get(field);
+        if (value == null || value.isJsonNull() || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
+            return 0;
+        }
+        return Math.max(0, value.getAsInt());
     }
 
     /** 降级截断：返回前 topN 的<b>拷贝</b>（subList 视图与原列表联动，语义不一致） */

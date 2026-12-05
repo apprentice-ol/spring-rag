@@ -18,6 +18,8 @@ export interface DocumentInfo {
   status: string
   errorMsg: string
   collectionId: number | null
+  /** 可见范围：PUBLIC=所有登录用户可检索查看；PRIVATE=仅上传者与被授权者（文件集内文档跟随文件集） */
+  visibility: 'PUBLIC' | 'PRIVATE'
   createdAt: string
   updatedAt: string
 }
@@ -27,11 +29,14 @@ export async function uploadDocument(
   collectionId?: number,
   /** true=纯文本切分（不保 block 元数据）；缺省/false=语义感知（block-aware） */
   plainText?: boolean,
+  /** 可见范围：不传后端按 PUBLIC */
+  visibility: 'PUBLIC' | 'PRIVATE' = 'PUBLIC',
 ): Promise<IngestionResult> {
   const form = new FormData()
   form.append('file', file)
   if (collectionId != null) form.append('collectionId', String(collectionId))
   if (plainText) form.append('plainText', 'true')
+  form.append('visibility', visibility)
   const { data } = await http.post<IngestionResult>('/docs/upload', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
   })

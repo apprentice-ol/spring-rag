@@ -3,11 +3,9 @@ package com.jjx.customer.platform.business.ops.rest;
 import com.jjx.customer.platform.business.ops.AutonomyLevel;
 import com.jjx.customer.platform.business.ops.OpsRunner;
 import com.jjx.customer.platform.business.ops.slot.OpsSlotCatalog;
-import com.jjx.customer.platform.knowledge.retrieval.RetrievalBudget;
-import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
 import com.jjx.customer.platform.config.properties.AgentProperties;
 import com.jjx.customer.platform.config.properties.ChatProperties;
-import com.jjx.customer.platform.business.ops.rest.DiagnoseResponse;
+import com.jjx.customer.platform.delivery.message.ConversationAccessService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.util.StringUtils;
@@ -16,7 +14,9 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 /**
  * 日志诊断入口（2026-09-12 框架化批次 2 合流：薄壳化调 {@link OpsDiagnoseAgent}，
@@ -31,12 +31,14 @@ import java.util.Map;
 @Slf4j
 @RestController
 @RequestMapping("/diagnose")
+@PreAuthorize("hasAuthority('ops:diagnose:run')")
 @RequiredArgsConstructor
 public class DiagnoseController {
 
     private final OpsRunner frameworkOpsRunner;
     private final ChatProperties chatProperties;
     private final AgentProperties agentProperties;
+    private final ConversationAccessService conversationAccessService;
 
     /**
      * 按 traceId 诊断（traceId 预填槽位；缺其余必填槽时返回追问说明而非结论）。
@@ -47,8 +49,10 @@ public class DiagnoseController {
     @PostMapping("/trace")
     public DiagnoseResponse diagnose(@RequestParam String traceId,
                                      @RequestParam(required = false) String autonomy) {
+        // 非 agent:trace:list 用户只能诊断自己会话的链路（traceId 反查 sa_agent_trace → sa_conversation 归属）
+        conversationAccessService.requireTraceIdReadable(traceId);
         // 框架主线：与对话链路同一实现（REST 为单轮：conversationId 为空，不落会话）
-        Map<String, String> slots = new java.util.LinkedHashMap<>(
+        Map<String, String> slots = new LinkedHashMap<>(
                 OpsSlotCatalog.sanitized(Map.of(OpsSlotCatalog.TRACE_ID, traceId)));
         if (StringUtils.hasText(autonomy)) {
             slots.put(AutonomyLevel.SLOT, AutonomyLevel.parse(autonomy).name());

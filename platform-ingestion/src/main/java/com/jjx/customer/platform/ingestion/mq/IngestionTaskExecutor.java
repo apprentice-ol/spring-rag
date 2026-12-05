@@ -8,11 +8,14 @@ import com.jjx.customer.platform.ingestion.domain.entity.IngestionTaskEntity;
 import com.jjx.customer.platform.ingestion.mapper.DocumentMapper;
 import com.jjx.customer.platform.ingestion.mapper.IngestionTaskMapper;
 import com.jjx.customer.platform.ingestion.service.IngestionService;
+import com.jjx.customer.platform.storage.service.FileStorageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.Semaphore;
@@ -50,6 +53,9 @@ public class IngestionTaskExecutor {
 
     /** 文档 Mapper，用于 docId 幂等检查 */
     private final DocumentMapper documentMapper;
+
+    /** 存储服务：按消息里的 storageKey 读回上传文件（对象存储后跨实例可达） */
+    private final FileStorageService fileStorageService;
 
     /** 执行闸门：消费线程（默认 20）在此排队，实际并发恒 ≤ EXECUTION_CONCURRENCY */
     private final Semaphore executionSlots = new Semaphore(EXECUTION_CONCURRENCY);
@@ -93,10 +99,11 @@ public class IngestionTaskExecutor {
         // 排队等执行位（不可中断：中断会让消费线程与信号量计数错乱）；单任务分钟级，队尾最长排队 = (消费线程数-并发) × 单任务时长
         executionSlots.acquireUninterruptibly();
         try {
-            byte[] bytes = Files.readAllBytes(Path.of(msg.getFilePath()));
-            // docId 必须透传：引擎按它做幂等清理，且与 /upload-async 返回给前端的 docId 对齐
+            byte[] bytes = readPayload(msg);
+            // docId 必须透传：引擎按它做幂等清理，且与 /upload-async 返回给前端的 docId 对齐；
+            // visibility / ownerUserId 同样透传（消费线程无登录态，属主与可见范围由生产侧捕获）
             ingestionService.ingest(bytes, msg.getFilename(), msg.getMimeType(),
-                    msg.getCollectionId(), null, msg.getDocId());
+                    msg.getCollectionId(), null, msg.getDocId(), msg.getVisibility(), msg.getOwnerUserId());
             updateStatus(msg.getTaskId(), "DONE", null);
             log.info("[IngestionTaskExecutor] 入库完成: taskId={}, docId={}", msg.getTaskId(), msg.getDocId());
         } catch (Exception e) {
@@ -104,12 +111,37 @@ public class IngestionTaskExecutor {
             updateStatus(msg.getTaskId(), "FAILED", e.getMessage());
         } finally {
             executionSlots.release();
-            // 消费完清理本地临时文件（此前按任务数无限累积）
-            try {
-                Files.deleteIfExists(Path.of(msg.getFilePath()));
-            } catch (IOException e) {
-                log.warn("[IngestionTaskExecutor] 临时文件清理失败: path={}, {}", msg.getFilePath(), e.getMessage());
+            cleanupPayload(msg);
+        }
+    }
+
+    /**
+     * 读回上传文件字节：优先 storageKey（经存储服务，跨实例可达）；
+     * 缺失时回退本地路径——仅消化滚动发布期在途的旧版消息（旧生产者只带 filePath）。
+     */
+    private byte[] readPayload(IngestionMessage msg) throws IOException {
+        if (StringUtils.hasText(msg.getStorageKey())) {
+            try (InputStream is = fileStorageService.openStream(msg.getStorageKey())) {
+                return is.readAllBytes();
             }
+        }
+        return Files.readAllBytes(Path.of(msg.getFilePath()));
+    }
+
+    /** 消费完清理暂存文件（storageKey 走存储服务删除；旧消息按本地路径删）。 */
+    private void cleanupPayload(IngestionMessage msg) {
+        if (StringUtils.hasText(msg.getStorageKey())) {
+            try {
+                fileStorageService.deleteByUrl(msg.getStorageKey());
+            } catch (Exception e) {
+                log.warn("[IngestionTaskExecutor] 暂存对象清理失败: key={}, {}", msg.getStorageKey(), e.getMessage());
+            }
+            return;
+        }
+        try {
+            Files.deleteIfExists(Path.of(msg.getFilePath()));
+        } catch (IOException e) {
+            log.warn("[IngestionTaskExecutor] 临时文件清理失败: path={}, {}", msg.getFilePath(), e.getMessage());
         }
     }
 

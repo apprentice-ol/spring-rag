@@ -5,10 +5,12 @@ import com.agentframework.definition.workflow.HumanRequest;
 import com.jjx.customer.platform.business.ops.AutonomyLevel;
 import com.jjx.customer.platform.business.ops.OpsRunner;
 import com.jjx.customer.platform.business.ops.slot.OpsSlotCatalog;
-import com.jjx.customer.platform.business.runtime.DegradeGuard;
+import com.jjx.customer.platform.cache.DegradeGuard;
 import com.jjx.customer.platform.business.trace.model.TraceView;
 import com.jjx.customer.platform.clarify.ClarifyRequest;
 import com.jjx.customer.platform.clarify.SlotQuestion;
+import com.jjx.customer.platform.common.auth.AuthPrincipal;
+import com.jjx.customer.platform.common.auth.CurrentUserHolder;
 import com.jjx.customer.platform.delivery.DeliveryPortFactory;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -29,6 +31,11 @@ public class AgentBranchDispatcher<S> {
 
     private static final TelemetryLogger log = TelemetryLogger.of(AgentBranchDispatcher.class);
 
+    /** 运维诊断权限点，与 DiagnoseController 类级 @PreAuthorize 用的是同一个码 */
+    static final String DIAGNOSE_PERMISSION = "ops:diagnose:run";
+    /** 无诊断权限时回给用户的一条提示（落库为助手消息，不进诊断） */
+    static final String DIAGNOSE_DENIED_MESSAGE = "没有权限执行运维诊断，请联系管理员开通。";
+
     private final OpsRunner opsRunner;
     private final DeliveryPortFactory<S> deliveryPortFactory;
     private final DegradeGate<S> degradeGate;
@@ -46,6 +53,19 @@ public class AgentBranchDispatcher<S> {
                                Map<String, String> prefillSlots,
                                Map<String, String> resumedSlots,
                                String autonomy) {
+        // 运维诊断权限（2026-12-04 终审后补）：/chat/stream 只要求「发起对话」，而这里的诊断 agent 会查全平台的日志与链路，
+        // 和 DiagnoseController 是同一件事，所以按同一个权限点 ops:diagnose:run 判，没权限就回一条提示、不进诊断。
+        // 没有身份（未装鉴权模块 / 单测）时放行：那种部署下没有权限可判，与 rag.auth.enabled=false 的语义一致；
+        // 免登态运行时过滤器会注入持有全部权限的 local-admin，不会走到「没有身份」这一支。
+        AuthPrincipal principal = CurrentUserHolder.get();
+        if (principal != null && !principal.hasPermission(DIAGNOSE_PERMISSION)) {
+            log.warn("[对话编排] 用户无运维诊断权限，不执行 agent 分支: conversationId={}, userId={}, type={}",
+                    conversationId, principal.userId(), agentType);
+            deliveryPortFactory.begin(sink, conversationId, question, otelTraceId, agentType, null)
+                    .emitNotice(conversationId, DIAGNOSE_DENIED_MESSAGE, otelTraceId);
+            return;
+        }
+
         // 槽位合并：会话已确认值 + 本轮预填（trace_id 等正则提取结果；只保留 ops 目录内槽位）
         Map<String, String> mergedSlots = new LinkedHashMap<>();
         if (resumedSlots != null) {

@@ -6,13 +6,16 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.jjx.customer.platform.common.auth.AuthPrincipal;
+import com.jjx.customer.platform.common.auth.CurrentUserHolder;
 import com.jjx.customer.platform.common.dto.PageResult;
 import com.jjx.customer.platform.common.exception.ClientException;
 import com.jjx.customer.platform.common.exception.ResourceNotFoundException;
+import com.jjx.customer.platform.conversation.ConversationOwnership;
 import com.jjx.customer.platform.config.prompt.PromptStore;
 import com.jjx.customer.platform.config.properties.ChatProperties;
+import com.jjx.customer.platform.eval.badcase.BadcaseEvidenceProvider;
 import com.jjx.customer.platform.eval.badcase.BadcaseTriageRules;
-import com.jjx.customer.platform.eval.badcase.EvidenceExtractor;
 import com.jjx.customer.platform.eval.config.EvalProperties;
 import com.jjx.customer.platform.eval.dao.entity.EvalDatasetEntity;
 import com.jjx.customer.platform.eval.dao.entity.EvalItemEntity;
@@ -46,6 +49,7 @@ import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -83,7 +87,7 @@ public class BadcaseServiceImpl implements BadcaseService {
     /** 起草时每篇文档取的最大片段数 */
     private static final int DRAFT_CHUNKS_PER_DOC = 15;
 
-    private final EvidenceExtractor evidenceExtractor;
+    private final ObjectProvider<BadcaseEvidenceProvider> evidenceProviders;
     private final EvalProperties evalProperties;
     private final EvalItemMapper itemMapper;
     private final EvalDatasetMapper datasetMapper;
@@ -94,6 +98,8 @@ public class BadcaseServiceImpl implements BadcaseService {
     private final ChatProperties chatProperties;
     private final PromptStore promptStore;
     private final JdbcTemplate jdbcTemplate;
+    /** 会话归属判权（弱依赖：纯脚手架模式下无实现 bean，getIfAvailable() 为 null 时跳过归属校验） */
+    private final ObjectProvider<ConversationOwnership> conversationOwnershipProvider;
 
     /** 起草标准答案用裸 client（与评测答案生成同款，不带查询链 Advisor）。
      *  字段注入 + @Qualifier：ChatClient 有多个实现 bean，构造器注入无法带限定符 */
@@ -111,13 +117,27 @@ public class BadcaseServiceImpl implements BadcaseService {
         if (request == null || request.messageId() == null) {
             throw new ClientException("messageId 不能为空");
         }
+        // 会话归属判权（步骤 3a）：普通用户不能替他人消息点踩/覆盖反馈记录；eval:badcase:manage
+        // 本来就管所有人的反馈，跳过。脚手架模式（无 ConversationOwnership 实现）跳过校验。
+        ConversationOwnership ownership = conversationOwnershipProvider.getIfAvailable();
+        if (ownership != null) {
+            AuthPrincipal principal = CurrentUserHolder.get();
+            boolean canManageFeedback = principal != null && principal.hasPermission("eval:badcase:manage");
+            if (!canManageFeedback) {
+                ownership.requireMessageReadable(request.messageId());
+            }
+        }
         // 幂等（by messageId）：重复点踩 = 更新原因/备注，不重复建条目
         EvalItemEntity existing = findByMessageId(request.messageId());
         if (existing != null) {
             return refreshExisting(existing, request);
         }
 
-        BadcaseEvidence evidence = evidenceExtractor.extract(request.messageId());
+        BadcaseEvidenceProvider provider = evidenceProviders.getIfAvailable();
+        if (provider == null) {
+            throw new ClientException("当前为纯脚手架模式，未接入对话业务模块，无法按 messageId 提取对话证据");
+        }
+        BadcaseEvidence evidence = provider.extract(request.messageId());
         if (evidence == null) {
             throw new ResourceNotFoundException("消息不存在: " + request.messageId());
         }
@@ -176,16 +196,19 @@ public class BadcaseServiceImpl implements BadcaseService {
         // 二者都以「新证据确实有轨迹」为前提——防轨迹被清理后用空证据覆盖掉好证据。
         boolean staleStructure = old != null && old.hasTrace() && old.hitCollections() == null;
         if (old == null || !old.hasTrace() || staleStructure) {
-            BadcaseEvidence fresh = evidenceExtractor.extract(request.messageId());
-            if (fresh != null && fresh.hasTrace()) {
-                existing.setEvidence(toJson(fresh));
-                BadcaseTriage current = parseTriage(existing.getTriage());
-                if (current == null || Boolean.TRUE.equals(current.auto())) {
-                    BadcaseTriageRules.Verdict verdict = BadcaseTriageRules.judge(fresh);
-                    existing.setTriage(toJson(new BadcaseTriage(verdict.stage().name(), true, verdict.note())));
+            BadcaseEvidenceProvider provider = evidenceProviders.getIfAvailable();
+            if (provider != null) {
+                BadcaseEvidence fresh = provider.extract(request.messageId());
+                if (fresh != null && fresh.hasTrace()) {
+                    existing.setEvidence(toJson(fresh));
+                    BadcaseTriage current = parseTriage(existing.getTriage());
+                    if (current == null || Boolean.TRUE.equals(current.auto())) {
+                        BadcaseTriageRules.Verdict verdict = BadcaseTriageRules.judge(fresh);
+                        existing.setTriage(toJson(new BadcaseTriage(verdict.stage().name(), true, verdict.note())));
+                    }
+                    changed = true;
+                    log.info("[Badcase] 补取证据成功: itemId={}, messageId={}", existing.getId(), request.messageId());
                 }
-                changed = true;
-                log.info("[Badcase] 补取证据成功: itemId={}, messageId={}", existing.getId(), request.messageId());
             }
         }
         if (changed) {
@@ -381,6 +404,14 @@ public class BadcaseServiceImpl implements BadcaseService {
     public Map<Long, Long> feedbackFlags(List<Long> messageIds) {
         if (messageIds == null || messageIds.isEmpty()) {
             return Map.of();
+        }
+        // 会话隔离（步骤 3a）：先按归属过滤出当前用户可读的消息，再查反馈标记（不暴露他人消息有无点踩）
+        ConversationOwnership ownership = conversationOwnershipProvider.getIfAvailable();
+        if (ownership != null) {
+            messageIds = new ArrayList<>(ownership.filterReadableMessageIds(messageIds));
+            if (messageIds.isEmpty()) {
+                return Map.of();
+            }
         }
         String in = messageIds.stream().filter(Objects::nonNull).distinct()
                 .map(id -> "'" + id + "'")

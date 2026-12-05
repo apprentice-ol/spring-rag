@@ -7,7 +7,8 @@ import com.agentframework.engine.toolexecutor.ToolContext;
 import com.agentframework.engine.toolexecutor.ToolInput;
 import com.agentframework.engine.toolexecutor.ToolResult;
 import com.jjx.customer.platform.business.ops.OpsProperties;
-import com.jjx.customer.platform.observe.openobserve.OpenObserveLogQueryClient;
+import com.jjx.ai.llmobservability.backends.openobserve.OpenObserveLogQueryClient;
+import com.jjx.ai.llmobservability.backends.openobserve.OpenObserveLogQueryClient.QueryResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -103,8 +104,12 @@ public class QueryLogsTool implements Tool {
     private ToolResult queryByTrace(String traceId, int limit) {
         // 精查键只由 traceId+limit 决定（时间字段置 0，历史日志不可变）
         String key = LogCacheKeys.logsKey(traceId, 0, 0, "", "", limit);
-        List<Map<String, Object>> logs = cached(key, cacheProps.traceTtlMinutes() * 60_000L,
+        QueryResult result = cached(key, cacheProps.traceTtlMinutes() * 60_000L,
                 () -> client.searchLogsByTraceId(traceId, limit));
+        if (!result.isOk()) {
+            return ToolResult.failed(failureText(result.failure()));
+        }
+        List<Map<String, Object>> logs = result.logs();
         List<Map<String, Object>> view = new ArrayList<>();
         for (Map<String, Object> record : logs) {
             Map<String, Object> line = new LinkedHashMap<>();
@@ -146,8 +151,12 @@ public class QueryLogsTool implements Tool {
         // 时间窗键：start/end 落分钟桶（end=now 不平整会永远 miss；分钟桶与 60s TTL 对齐）
         String key = LogCacheKeys.logsKey("", LogCacheKeys.floorMinute(startMs),
                 LogCacheKeys.floorMinute(endMs), keyword, level, limit);
-        List<Map<String, Object>> logs = cached(key, cacheProps.windowTtlSeconds() * 1000L,
+        QueryResult result = cached(key, cacheProps.windowTtlSeconds() * 1000L,
                 () -> client.searchLogs(startMs, endMs, String.join(" AND ", conditions), limit));
+        if (!result.isOk()) {
+            return ToolResult.failed(failureText(result.failure()));
+        }
+        List<Map<String, Object>> logs = result.logs();
 
         List<Map<String, Object>> view = new ArrayList<>();
         for (Map<String, Object> record : logs) {
@@ -235,9 +244,15 @@ public class QueryLogsTool implements Tool {
         }
     }
 
-    /** 带过期读取：命中未过期直接返回，否则查库并写缓存（异常全吞，绝不阻断查询）。 */
-    private List<Map<String, Object>> cached(String key, long ttlMillis,
-            java.util.function.Supplier<List<Map<String, Object>>> loader) {
+    /**
+     * 带过期读取：命中未过期直接返回，否则查库并写缓存（异常全吞，绝不阻断查询）。
+     *
+     * <p><b>仅成功结果入缓存</b>（空结果也是成功——"历史日志不可变，空也可缓存"的语义保留）。
+     * 失败若入缓存，一次瞬态故障（字段名 400 / 网络抖动）会被 TTL 固化成"永远查不到"——
+     * 2026-10-14 服务器实证：精查 400 被 24h 缓存毒化，卡片一直显示"未命中"（其实从未查成）。</p>
+     */
+    private QueryResult cached(String key, long ttlMillis,
+            java.util.function.Supplier<QueryResult> loader) {
         if (!cacheProps.enabled()) {
             return loader.get();
         }
@@ -246,13 +261,24 @@ public class QueryLogsTool implements Tool {
         if (entry != null && now < entry.expiresAt) {
             return entry.value;
         }
-        List<Map<String, Object>> fresh = loader.get();
-        try {
-            cache.put(key, new TimedEntry(fresh, now + ttlMillis));
-        } catch (Exception e) {
-            log.debug("[query-logs] 缓存写入失败（忽略）：{}", e.getMessage());
+        QueryResult fresh = loader.get();
+        if (fresh.isOk()) {
+            try {
+                cache.put(key, new TimedEntry(fresh, now + ttlMillis));
+            } catch (Exception e) {
+                log.debug("[query-logs] 缓存写入失败（忽略）：{}", e.getMessage());
+            }
         }
         return fresh;
+    }
+
+    /**
+     * 查询失败的统一回喂文案：<b>明确"这不是没查到"</b>——字段名/配置类错误最容易被
+     * 误读成"日志里没有这条记录"，把用户和模型都带向错误方向。
+     */
+    private static String failureText(String reason) {
+        return "日志查询执行失败：" + reason
+                + "。这不是「没有日志」——请检查 ops.openobserve 的 stream/字段名配置，或稍后重试。";
     }
 
     private static Object firstOf(Map<String, Object> record, String... names) {
@@ -305,6 +331,6 @@ public class QueryLogsTool implements Tool {
     }
 
     /** 缓存值 + 过期时间。 */
-    private record TimedEntry(List<Map<String, Object>> value, long expiresAt) {
+    private record TimedEntry(QueryResult value, long expiresAt) {
     }
 }

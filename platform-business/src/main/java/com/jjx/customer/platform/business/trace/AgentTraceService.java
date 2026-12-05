@@ -19,6 +19,11 @@ public interface AgentTraceService {
     /** 批量按消息 id 查 traceId（历史消息加载时一次回填，跳 OpenObserve 全链路用），无则空 Map。 */
     Map<Long, String> traceIdsByMessageIds(Collection<Long> messageIds);
 
+    /**
+     * 按 OTel traceId 反查关联的会话 id（去重、过滤空白），供诊断入口做会话归属判权，无则空 List。
+     */
+    List<String> findConversationIdsByTraceId(String traceId);
+
     /** 分页列表（可按 paradigm / question 关键词过滤）。 */
     PageResult<AgentTraceEntity> page(int page, int size, String paradigm, String keyword);
 

@@ -91,6 +91,34 @@ service:
 > 注：早期版本在 collector 里有 `transform/langfuse` processor（OTTL 做 rag.* → langfuse.* 映射），
 > 现已**上收应用侧**（llm-observability-backends 的 `LangfuseAttributeKeyMapper`，与 collector 是否在场无关），
 > collector 只做扇出/过滤/批量，见配置文件头注释。
+>
+> `filter/drop-noise` 只丢名字以 `http get ` 开头、且不带 `session.id` / `gen_ai.system` 的 span——也就是 GET 请求的
+> **入口** span，它下面的子 span 照常转发。本意是去掉页面轮询这类 GET 噪声，实际效果是每个 GET 请求都在追踪列表里
+> 变成一条只剩 SQL / 鉴权 span 的「没有入口的碎片」（2026-12-05 实测：修复前 26 小时约 7100 条 trace，其中约 5600 条是这种碎片，带入口的约 1500 条）。
+> collector 配置在 `docker-infra`、跨项目共用，所以采集范围放在应用侧收口，见下节。
+
+### trace 的采集范围（应用侧，2026-12-05）
+
+`TraceRootPolicyConfig`（platform-bootstrap）让只有主链路的入口新开 trace，其余 HTTP 请求整棵不产生 span：
+
+| 配置 | 作用 |
+| :--- | :--- |
+| `telemetry.tracing.http-roots` | 会新开 trace 的 HTTP 入口白名单，每项「方法 + 路径前缀」（路径不含 `/api/rag` 上下文路径），方法可省略；按段匹配，`/mcp` 同时覆盖 `/mcp/admin/call`。默认是知识问答、MCP 工具调用、文档入库、评测运行与重评、bad case 的候选检索 / 答案起草、诊断 |
+| `management.observations.enable.tasks=false` | 定时任务的执行观测（`tasks.scheduled.execution`，目前只有 `TaskReaper` 的回收扫描）整类关掉 |
+| `management.tracing.sampling.probability` | 照常生效：白名单内的入口再按比例采样；不从 HTTP 入口开始的根 span（后台的模型调用、`eval.item`）只看这个比例，它们带模型用量和费用，不受白名单限制 |
+
+实现方式：取代 Boot 的 `Sampler` bean，根采样器先过白名单再按 trace id 比例，外层 `ParentBased` 让子 span 跟随入口
+（带上游 trace 上下文的请求同样按白名单判定）；取代 Boot 的接收端 handler，在入口 span 启动前把请求方法和路径递给
+采样器——采样器只在 span 启动时被调用一次，那时拿不到路由（micrometer 桥先用空名字建 span，请求结束才改名）。
+
+两个约束：
+
+- 白名单里不要加 GET：collector 的 `filter/drop-noise` 会丢掉 GET 的入口 span，加进来只会重新留下碎片。要放开 GET，
+  先把 collector 那条规则改成按整条 trace 丢弃。
+- 不要改用 `ObservationPredicate` 关入口：入口没有 span 后子 span 各自成根，碎片更多。
+
+验证：`GET /api/rag/docs/collections`、`POST /api/rag/auth/login` 这类请求在 OpenObserve 的 traces 流里不再出现任何 span
+（包括它们下面的 SQL）；`POST /api/rag/chat/stream` 的 trace 结构不变。
 
 ### 新增/替换后端三步（无需改业务代码）
 
@@ -315,6 +343,9 @@ obsTemplate.dimensionOnOutput(AgentRetrievalResult.class, r -> Map.of("agent", r
 默认 `spring.application.name`）；后端不认标准的地方（仅 Langfuse）由 llm-observability-backends 的
 `LangfuseAttributeKeyMapper` 在**应用内**追加 `langfuse.*`——与 collector 是否在场无关
 （`telemetry.collector.enabled` 两种模式行为一致；`telemetry.langfuse.attribute-mapping.enabled=false` 可停用）。
+**当前默认关闭**（2026-12-05，两份 telemetry 配置都已关）：项目不部署 Langfuse，映射出的
+`langfuse.observation.input/output` 与 `{ns}.step.input/output` 是同一份值的副本，在 OpenObserve 里只是让每个 span
+的属性翻倍（实测占一条对话 trace 属性量的 32%）。重新接入 Langfuse 时把它改回 `true`。
 OTel 标准字段、生态通用字段（`gen_ai.prompt` / `gen_ai.completion` 等大多数框架沿用的 key）一律收口在
 `AttributeKeys` 常量，框架/业务代码禁止写属性 key 字面量；其余自定义字段沿用命名空间前缀约定。
 trace 级输入/输出由 llm-observability 直接写 OTel GenAI 标准属性 `gen_ai.input/output.messages`

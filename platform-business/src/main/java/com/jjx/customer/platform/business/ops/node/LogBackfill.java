@@ -127,7 +127,8 @@ public final class LogBackfill {
             writes.put(OpsSlotCatalog.TIME, window);
         }
         int provenanceBefore = provenance.size();
-        int calls = queryLogs(node, context, confirmed, writes, provenance, policy);
+        Lookup lookup = queryLogs(node, context, confirmed, writes, provenance, policy);
+        int calls = lookup.calls();
 
         String traceKey = confirmed.get(OpsSlotCatalog.TRACE_ID);
         boolean keyIsTraceId = looksLikeTraceId(traceKey);
@@ -147,9 +148,16 @@ public final class LogBackfill {
         if (!attempted || hit) {
             return new Outcome(calls, attempted, hit, keyword, window, "");
         }
-        return new Outcome(calls, true, false, keyword, window,
-                "已在「" + windowText(window) + "」内按关键字「" + abbreviate(keyword, 30)
-                        + "」检索业务日志：未命中");
+        // 失败先于"未命中"判定：查询没跑成时"未命中"是假象（2026-10-14 服务器实证——
+        // 字段名 400 被讲成"按关键字未命中"，用户在错误方向上反复换关键字）
+        if (lookup.failure() != null) {
+            return new Outcome(calls, true, false, keyword, window, failureNote(lookup.failure()));
+        }
+        if (lookup.traceQueried()) {
+            return new Outcome(calls, true, false, keyword, window,
+                    detailMissNote(confirmed.get(OpsSlotCatalog.TRACE_ID)));
+        }
+        return new Outcome(calls, true, false, keyword, window, missNote(window, keyword));
     }
 
     /**
@@ -195,13 +203,29 @@ public final class LogBackfill {
     }
 
     /**
+     * 反查执行概要。
+     *
+     * @param calls        实际发生的 query_logs 调用次数（受档位额度约束）
+     * @param traceQueried 是否执行过 traceId 精查（note 文案据此区分"关键字未命中"与"精查未命中"——
+     *                     精查模式没有"按关键字查"这回事，借关键字变量拼文案正是 2026-10-14 的误导来源）
+     * @param failure      查询失败原因（空 = 未失败）；有值时 note 必须报失败而不是"未命中"
+     */
+    private record Lookup(int calls, boolean traceQueried, String failure) {
+    }
+
+    /**
      * 反查主体：关键字反查 traceId → traceId 精查挖细节。
      *
-     * @return 实际发生的工具调用次数（L2 ≤2 / L3 ≤3）
+     * <p>失败与"未命中"分开记：查询失败（字段名 400 / 服务不可用等）说明查询本身没跑成，
+     * 不能伪装成"日志里没有"——note 层据此给出修复方向而不是让用户反复换关键字。</p>
+     *
+     * @return 执行概要（次数 L2 ≤2 / L3 ≤3、是否精查过、失败原因）
      */
-    private int queryLogs(NodeDefinition node, NodeContext context, Map<String, String> confirmed,
+    private Lookup queryLogs(NodeDefinition node, NodeContext context, Map<String, String> confirmed,
             Map<String, Object> writes, List<Map<String, String>> provenance, AutonomyPolicy policy) {
         int calls = 0;
+        boolean traceQueried = false;
+        String failure = null;
         // 关键数据槽可能是标准 traceId（全链路精查），也可能是业务键（orderNo/requestId，当关键字模糊查）
         String traceKey = confirmed.get(OpsSlotCatalog.TRACE_ID);
         boolean keyIsTraceId = looksLikeTraceId(traceKey);
@@ -218,15 +242,19 @@ public final class LogBackfill {
         // 只有关键字没时间窗 = 全时段扫描：慢，而且很容易捞到无关记录（实测把平台自己的日志当业务日志）
         String window = confirmed.get(OpsSlotCatalog.TIME);
         if (!keyIsTraceId && !isBlank(keyword) && !isBlank(window) && anythingResolvable) {
-            String traceId = searchByKeyword(keyword, window, node, context);
+            ToolResult keywordResult = searchByKeyword(keyword, window, node, context);
             calls++;
+            String traceId = extractTraceId(keywordResult);
             // 换条件重试：带时间窗查无果 → 去掉窗口再查一次（用户给的时间窗本身可能就是错的）。
             // 只有预算还留得下后续精查时才做——L2 的两次额度刚好是「关键字 + 精查」，L3 才有余量
             if (traceId == null && !isBlank(window) && calls + 1 < policy.maxResolveCalls()) {
-                traceId = searchByKeyword(keyword, "", node, context);
+                keywordResult = searchByKeyword(keyword, "", node, context);
                 calls++;
-                if (traceId != null) {
-                    log.info("[ops-log] 换条件重试命中（去掉时间窗）：keyword={}", keyword);
+                if (keywordResult != null && keywordResult.success()) {
+                    traceId = extractTraceId(keywordResult);
+                    if (traceId != null) {
+                        log.info("[ops-log] 换条件重试命中（去掉时间窗）：keyword={}", keyword);
+                    }
                 }
             }
             if (traceId != null) {
@@ -234,6 +262,8 @@ public final class LogBackfill {
                 provenance.add(provenance(OpsSlotCatalog.TRACE_ID, traceId, SlotProvenance.SOURCE_LOG,
                         "日志反查关键字「" + keyword + "」命中"));
                 confirmed.put(OpsSlotCatalog.TRACE_ID, traceId);
+            } else {
+                failure = toolFailure("关键字查", keywordResult);
             }
         }
         // ② traceId 精查提取 报文/接口/错误（业务键不是 traceId，已在 ① 当关键字查过，不能再走精查）
@@ -245,19 +275,31 @@ public final class LogBackfill {
         if (traceId != null && !traceId.isBlank() && needsDetail && calls < policy.maxResolveCalls()) {
             ToolResult detail = runTool("query_logs", Map.of("trace_id", traceId, "limit", 30), node, context);
             calls++;
+            traceQueried = true;
+            if (detail == null || !detail.success()) {
+                failure = firstNonBlank(failure, toolFailure("traceId 精查", detail));
+            }
             extractFromLogLines(detail, confirmed, writes, provenance);
         }
-        return calls;
+        return new Lookup(calls, traceQueried, failure);
+    }
+
+    /** @return 从工具结果提炼失败原因（成功或未执行返回 null）。 */
+    private static String toolFailure(String phase, ToolResult result) {
+        if (result == null) {
+            return phase + "：工具执行异常";
+        }
+        return result.success() ? null : phase + "：" + abbreviate(result.error(), 120);
     }
 
     /**
-     * 关键字模糊查一次，返回命中的 traceId。
+     * 关键字模糊查一次（原样返回工具结果——"执行失败"与"执行成功但没命中"必须能被调用方区分）。
      *
      * @param keyword 关键字（业务键 / 接口名 / 错误摘要）
      * @param window  时间窗（{@code start~end}，空 = 不限时段）
-     * @return 命中最多出现的 traceId；无命中返回 null
+     * @return query_logs 工具结果（null = 工具执行异常）
      */
-    private String searchByKeyword(String keyword, String window, NodeDefinition node, NodeContext context) {
+    private ToolResult searchByKeyword(String keyword, String window, NodeDefinition node, NodeContext context) {
         Map<String, Object> args = new LinkedHashMap<>();
         args.put("keyword", keyword);
         args.put("limit", 10);
@@ -266,7 +308,7 @@ public final class LogBackfill {
             args.put("start", range[0]);
             args.put("end", range[1]);
         }
-        return extractTraceId(runTool("query_logs", args, node, context));
+        return runTool("query_logs", args, node, context);
     }
 
     /**
@@ -336,6 +378,29 @@ public final class LogBackfill {
         return startDate.equals(endDate)
                 ? startDate + " " + startTime + " ~ " + endTime
                 : startDate + " " + startTime + " ~ " + endDate + " " + endTime;
+    }
+
+    /** 关键字查执行成功但未命中（含窗口与关键字，供用户核对输入）。 */
+    static String missNote(String window, String keyword) {
+        return "已在「" + windowText(window) + "」内按关键字「" + abbreviate(keyword, 30)
+                + "」检索业务日志：未命中";
+    }
+
+    /**
+     * traceId 精查执行成功但未命中。
+     *
+     * <p>必须与关键字未命中分开：精查模式没有"按关键字查"这回事——借关键字变量拼
+     * "按关键字 XX 检索"正是 2026-10-14 的误导来源（卡片显示按「下单接口」查未命中，
+     * 实际从未查过该关键字，真正的动作是精查失败）。</p>
+     */
+    static String detailMissNote(String traceId) {
+        return "已按 traceId「" + abbreviate(traceId, 32) + "」精查业务日志：未命中";
+    }
+
+    /** 查询执行失败（区别于"未命中"：查询本身没跑成，多为配置/服务问题，给出修复方向）。 */
+    static String failureNote(String failure) {
+        return "日志查询执行失败：" + failure
+                + "。这不是「没有日志」——请核对 ops.openobserve 的 stream/字段名配置，或稍后重试";
     }
 
     private void extractFromLogLines(ToolResult result, Map<String, String> confirmed,

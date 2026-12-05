@@ -23,4 +23,9 @@ traceId：{{slots.trace_id}}
    - 响应报文：日志里含「响应/resp/出参/返回」的行，同样原样摘录
    - 日志没给全的项，明确写「日志中未见」，并在需要时用 ask_user 向用户要
 4. 找到异常后，如需理解接口规范/已知问题，用 retrieve_knowledge 查操作手册与接口文档
-5. 日志查不到时：放宽时间窗、换关键字（接口路径片段、错误码）、或判断为需要用户补充信息
+5. 性能/批量故障/全局状态排查优先选用 OpenObserve 观测工具（当工具清单中已注册时）：
+   - 已知 traceId 需要看耗时分布或慢 SQL → 调 `oo_query_trace_spans`
+   - 排查整体变慢、超时、接口抖动 → 先调 `oo_service_health_summary` 看延迟分位与 JVM/连接池健康状态，再调 `oo_find_slow_traces` 定位慢接口/慢 SQL
+   - 排查批量报错或未知高频异常 → 调 `oo_top_error_patterns` 聚类 Top 报错并取样本 traceId 下钻
+   - 排查大模型调用延迟、费用或模型侧报错 → 调 `oo_llm_usage_summary`
+6. 日志查不到时：放宽时间窗、换关键字（接口路径片段、错误码）、或判断为需要用户补充信息

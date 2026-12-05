@@ -210,24 +210,49 @@ export interface ObserveLinks {
     logUrl: string
     /** trace 详情深链模板（含 {traceId} 占位符）：消息气泡「OO 链路」按此跳转 */
     traceDetailUrlTemplate: string
+}
+
+/** OpenObserve 查看账号（与链接拆开：需 observe:credentials 权限，无权限时后端返回 403） */
+export interface ObserveCredentials {
     org: string
     email: string
     password: string
 }
 
-/** 链路追踪：从后端获取 OpenObserve 跳转链接 + 只读账号（地址由后端 openobserve.web-url 配置决定） */
+/** 链路追踪：从后端获取 OpenObserve 跳转链接（地址由后端 openobserve.web-url 配置决定）；账号走 /observe/credentials */
 export async function getObserveLinks(): Promise<ObserveLinks> {
     const {data} = await http.get<ObserveLinks>('/observe/links')
     return data
 }
 
+/** OpenObserve 账号：TraceView 账号卡挂载时单独拉取，403 时前端只提示无权限 */
+export async function getObserveCredentials(): Promise<ObserveCredentials> {
+    const {data} = await http.get<ObserveCredentials>('/observe/credentials')
+    return data
+}
+
 // ── OO trace 详情深链构建（对话气泡「链路」/ 轨迹列表 traceId 共用） ──
-// 模板模块级缓存一次（import 即预取）；OO 要求 from/to 微秒时间戳，缺省会重定向到列表页
+// OO 要求 from/to 微秒时间戳，缺省会重定向到列表页。
+// 不再 import 即预取：鉴权开启且未登录时 /observe/links 会 401，
+// 401 触发的登录失效处理和路由首次导航有竞态（会改写 redirect 参数）。
+// 改为惰性预取，由 router.afterEach 在登录态确定后调用。
 let ooTraceTpl = ''
-getObserveLinks().then((l) => {
-    ooTraceTpl = l.traceDetailUrlTemplate || ''
-}).catch(() => {
-})
+let observeLinksPromise: Promise<void> | null = null
+
+/** 幂等预取 OO trace 深链模板：仅首次真正请求，结果与 Promise 一并缓存；失败（含 401/403）静默吞掉、不重试。 */
+export function ensureObserveLinks(): Promise<void> {
+    if (observeLinksPromise) {
+        return observeLinksPromise
+    }
+    observeLinksPromise = getObserveLinks()
+        .then((l) => {
+            ooTraceTpl = l.traceDetailUrlTemplate || ''
+        })
+        .catch(() => {
+            // 模板缺省时 traceDetailUrl 返回空串，页面按无深链展示
+        })
+    return observeLinksPromise
+}
 
 /** 生成 trace 详情深链：tsMs 为消息时间（ms），窗口 ±10min；模板未就绪返回空串。 */
 export function traceDetailUrl(traceId: string, tsMs?: number): string {

@@ -54,7 +54,7 @@ public class SemanticAnswerCache {
     }
 
     /**
-     * 按相似问题查缓存答案。
+     * 按相似问题查缓存答案（默认全可见范围）。
      *
      * @param normalizedQuestion 归一化问题（与写入同源，管线传 ruleNormalized）
      * @param paradigm           agent 范式
@@ -62,9 +62,29 @@ public class SemanticAnswerCache {
      * @return 命中的答案与引用；未启用/embedding 失败/无相似行/相似度不足均返回 empty
      */
     public Optional<SemanticHit> lookup(String normalizedQuestion, String paradigm, String promptHash) {
+        return lookup(normalizedQuestion, paradigm, promptHash, "all");
+    }
+
+    /**
+     * 按相似问题查缓存答案（带可见范围指纹，不同范围隔离命中）。
+     *
+     * @param normalizedQuestion 归一化问题（与写入同源，管线传 ruleNormalized）
+     * @param paradigm           agent 范式
+     * @param promptHash         prompt 内容指纹（改任一层 prompt 自动失配，与 exact 层同口径）
+     * @param scopeKey           可见范围指纹（空/空白兜底 "all"）
+     * @return 命中的答案与引用；未启用/embedding 失败/无相似行/相似度不足均返回 empty
+     */
+    public Optional<SemanticHit> lookup(String normalizedQuestion, String paradigm,
+                                        String promptHash, String scopeKey) {
         CacheProperties.Semantic props = cacheProperties.getSemantic();
         if (!cacheProperties.isEnabled() || !props.isEnabled()) {
             return Optional.empty();
+        }
+        String effectiveScope;
+        if (scopeKey == null || scopeKey.isBlank()) {
+            effectiveScope = "all";
+        } else {
+            effectiveScope = scopeKey;
         }
         try {
             String collectionKey = DocumentVersionStamp.ALL_COLLECTIONS; // 语义缓存以全库版本为失效轴
@@ -74,14 +94,14 @@ public class SemanticAnswerCache {
             }
             float[] vector = queryEmbedder.embed(normalizedQuestion);
             PGvector pgVector = new PGvector(vector);
-            // top-1 相似（cosine 距离 → 相似度 = 1 - distance），WHERE 匹配范式、当前 docver 与 prompt 指纹
+            // top-1 相似（cosine 距离 → 相似度 = 1 - distance），WHERE 匹配范式、当前 docver、prompt 指纹与可见范围
             List<Row> rows = jdbcTemplate.query(
                     "SELECT id, answer, citations, message_id, 1 - (question_embedding <=> ?::vector) AS sim "
-                            + "FROM sa_cache_answer WHERE paradigm = ? AND docver = ? AND prompt_hash = ? "
+                            + "FROM sa_cache_answer WHERE paradigm = ? AND docver = ? AND prompt_hash = ? AND scope_key = ? "
                             + "ORDER BY question_embedding <=> ?::vector LIMIT 1",
                     (rs, i) -> new Row(rs.getLong("id"), rs.getString("answer"),
                             rs.getString("citations"), (Long) rs.getObject("message_id"), rs.getDouble("sim")),
-                    pgVector, paradigm, version, promptHash, pgVector);
+                    pgVector, paradigm, version, promptHash, effectiveScope, pgVector);
             if (rows.isEmpty() || rows.get(0).sim() < props.getThreshold()) {
                 cacheMetrics.miss("semantic");
                 return Optional.empty();
@@ -89,8 +109,11 @@ public class SemanticAnswerCache {
             Row hit = rows.get(0);
             cacheMetrics.hit("semantic");
             bumpHitCount(hit.id());
-            log.info("[语义缓存] 命中: sim={}, question=\"{}\"", String.format("%.4f", hit.sim()),
-                    normalizedQuestion.length() > 60 ? normalizedQuestion.substring(0, 60) + "…" : normalizedQuestion);
+            String preview = normalizedQuestion;
+            if (preview != null && preview.length() > 60) {
+                preview = preview.substring(0, 60) + "…";
+            }
+            log.info("[语义缓存] 命中: sim={}, question=\"{}\"", String.format("%.4f", hit.sim()), preview);
             return Optional.of(new SemanticHit(hit.answer(), hit.citations(), hit.messageId()));
         } catch (Exception e) {
             log.debug("[语义缓存] 查询异常当 miss: {}", e.getMessage());
@@ -99,15 +122,29 @@ public class SemanticAnswerCache {
     }
 
     /**
-     * 写入语义缓存行（answer 非空才写；citations 可 null）。
-     * docver 取写入时点全库版本——文档重灌后新查询按新版本 WHERE，旧行自然失配等清理；
-     * prompt_hash 同入行——改任一层 prompt 后按指纹 WHERE 自然失配。
+     * 写入语义缓存行（默认全可见范围）。
      */
     public void store(String normalizedQuestion, String answer, String citationsJson,
                       String paradigm, String promptHash, Long messageId) {
+        store(normalizedQuestion, answer, citationsJson, paradigm, promptHash, messageId, "all");
+    }
+
+    /**
+     * 写入语义缓存行（answer 非空才写；citations 可 null）。
+     * docver 取写入时点全库版本——文档重灌后新查询按新版本 WHERE，旧行自然失配等清理；
+     * prompt_hash 与 scope_key 同入行——改 prompt 或换可见范围后自然失配。
+     */
+    public void store(String normalizedQuestion, String answer, String citationsJson,
+                      String paradigm, String promptHash, Long messageId, String scopeKey) {
         CacheProperties.Semantic props = cacheProperties.getSemantic();
         if (!cacheProperties.isEnabled() || !props.isEnabled() || answer == null || answer.isBlank()) {
             return;
+        }
+        String effectiveScope;
+        if (scopeKey == null || scopeKey.isBlank()) {
+            effectiveScope = "all";
+        } else {
+            effectiveScope = scopeKey;
         }
         try {
             long version = docver.current(DocumentVersionStamp.ALL_COLLECTIONS);
@@ -116,10 +153,10 @@ public class SemanticAnswerCache {
             }
             float[] vector = queryEmbedder.embed(normalizedQuestion);
             jdbcTemplate.update(
-                    "INSERT INTO sa_cache_answer (question, question_embedding, answer, citations, paradigm, docver, prompt_hash, message_id) "
-                            + "VALUES (?, ?::vector, ?, ?::jsonb, ?, ?, ?, ?)",
+                    "INSERT INTO sa_cache_answer (question, question_embedding, answer, citations, paradigm, docver, prompt_hash, scope_key, message_id) "
+                            + "VALUES (?, ?::vector, ?, ?::jsonb, ?, ?, ?, ?, ?)",
                     normalizedQuestion, new PGvector(vector), answer,
-                    citationsJson != null ? citationsJson : null, paradigm, version, promptHash, messageId);
+                    citationsJson, paradigm, version, promptHash, effectiveScope, messageId);
             maybeCleanup(props);
         } catch (Exception e) {
             log.debug("[语义缓存] 写入失败（忽略）: {}", e.getMessage());

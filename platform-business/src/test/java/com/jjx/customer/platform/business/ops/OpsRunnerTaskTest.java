@@ -333,17 +333,21 @@ class OpsRunnerTaskTest {
     }
 
     /**
-     * 真机 bug 回归（2026-09-20）：用户改说另一个接口后，任务槽位里仍是旧接口——
-     * 抽槽语义是「已确认值优先、只填空缺」，旧值不清理就永远占位，新值抽不进来，
-     * 模型同时收到矛盾的 {@code {{slots.interface}}} 与 {@code {{slots.user_directive}}}。
+     * 换目标语义（2026-10-14 修订）：<b>已收尾任务收到新的排查目标 = 新的诊断需求，另开新任务</b>——
+     * 不是"同一任务的下一轮"。旧实现复用同一任务继续，本轮会继承旧任务的主张编号
+     * （被当成"上一轮判断"整体取代/修正），实测两个独立问题互相 SUPERSEDE、
+     * 旧故障证据混进新目标；而"清旧槽让新值抽进来"又是在同一个任务里打补丁。
+     * 两难的正解是分开：新任务主张台账从零起（不注入 prior_findings 编号），
+     * 条件槽（环境/时间/现象）沿用不丢语境。
      */
     @Test
-    void 换目标_旧目标痕迹被清除_条件槽保留() {
+    void 换目标_已收尾后另开新任务_条件槽继承_旧目标痕迹不落地() {
         OpsGraphSuspendTest.ScriptedAskModel askModel = new OpsGraphSuspendTest.ScriptedAskModel()
                 .enqueue("{\"environment\":null,\"interface\":null,\"time\":null}", "[]",
                         "{\"slots\":{\"symptoms\":\"偶发\"},\"directive\":\"报错只在灰度机器上出现\"}",
-                        "{\"action\":\"continue\"}", "{\"action\":\"continue\"}");
-        // attempt 2 不给脚本：抽槽返回默认值（解析不出槽位）→ 被清空的 interface 保持空 → 走问齐挂起
+                        "{\"action\":\"continue\"}", "{\"action\":\"continue\"}")
+                // 新任务轮：抽槽（新接口）→ 自主补全（无推断）
+                .enqueue("{\"interface\":\"/api/order/create\"}", "[]");
         ScriptedModelProvider thinkModel = new ScriptedModelProvider()
                 .enqueueText("{\"answer\":\"定位：订单服务 NPE\"}")
                 .enqueueText("{\"answer\":\"已生成修正报文\"}")
@@ -353,7 +357,7 @@ class OpsRunnerTaskTest {
         InMemoryFindingService findings = new InMemoryFindingService();
         OpsRunner runner = runnerOf(engine, tasks, findings);
 
-        // ---- 首轮：补齐环境/接口/时间 + traceId/报文等目标痕迹 ----
+        // ---- 首轮：补齐环境/接口/时间 + traceId/报文等目标痕迹，收尾 ----
         runner.run("接口报错了帮忙看看", Map.of(), CONV);
         Map<String, String> answer = new LinkedHashMap<>();
         answer.put("user_clarify", "prod 环境 /api/invoice/reverse 最近1小时");
@@ -364,22 +368,33 @@ class OpsRunnerTaskTest {
         answer.put("payload", "{\"invoiceCode\":\"\",\"invoiceNumber\":\"00412345\"}");
         runner.run("prod 环境 /api/invoice/reverse 最近1小时", answer, CONV);
         runner.run("#decision:confirm", Map.of("user_clarify", "#decision:confirm"), CONV);
-        String taskId = tasks.taskIds().iterator().next();
+        String task1 = tasks.taskIds().iterator().next();
+        assertEquals(AgentTaskState.Status.CONCLUDED, tasks.statusOf(task1));
 
         // ---- 换目标：消息里出现与任务已确立不同的接口路径 ----
         runner.run("另一个接口 /api/order/create 也报错了，帮我看看", Map.of(), CONV);
 
-        String attempt2 = AgentTaskState.attemptIdOf(taskId, 2);
-        assertEquals("/api/order/create", engine.contexts().slots(attempt2).getString("interface", ""),
-                "旧接口被清后新接口才能抽进来——不清则抽槽的「已确认值优先」会让旧值一直占位");
-        assertEquals("", engine.contexts().slots(attempt2).getString("trace_id", ""),
-                "旧 traceId 属于已切换的目标，必须清（本轮没给新的，故为空）");
-        assertEquals("", engine.contexts().slots(attempt2).getString("payload", ""),
-                "旧故障的报文是该目标的观测，必须清");
-        assertEquals("prod", engine.contexts().slots(attempt2).getString("environment", ""),
-                "环境是「在什么条件下查」，与换目标无关，保留");
-        assertFalse(engine.contexts().slots(attempt2).getString("time", "").isBlank(),
-                "时间窗同理保留（抽槽会把它规范化为 ISO 窗口，故只断言非空）");
+        assertEquals(2, tasks.taskIds().size(), "已收尾任务收到新目标应另开新任务，而不是复用同任务");
+        assertEquals(AgentTaskState.Status.CONCLUDED, tasks.statusOf(task1),
+                "旧任务保持已收尾态，不被新目标动到");
+        String task2 = tasks.taskIds().stream().filter(id -> !id.equals(task1))
+                .findFirst().orElseThrow();
+        String firstAttempt = AgentTaskState.attemptIdOf(task2, 1);
+        assertTrue(engine.contexts().load(firstAttempt).isPresent(), "新任务是第 1 个 attempt：" + firstAttempt);
+        assertEquals("/api/order/create", engine.contexts().slots(firstAttempt).getString("interface", ""),
+                "新目标接口进新任务（不再有'清旧值让新值抽进来'的两难）");
+        assertEquals("prod", engine.contexts().slots(firstAttempt).getString("environment", ""),
+                "条件槽（环境）沿用——「在什么条件下查」与排查目标无关");
+        assertFalse(engine.contexts().slots(firstAttempt).getString("time", "").isBlank(),
+                "条件槽（时间）沿用（抽槽会把它规范化为 ISO 窗口，故只断言非空）");
+        assertEquals("", engine.contexts().slots(firstAttempt).getString("trace_id", ""),
+                "旧目标的 traceId 不落地到新任务");
+        assertEquals("", engine.contexts().slots(firstAttempt).getString("payload", ""),
+                "旧故障的报文不落地到新任务");
+        assertEquals("", engine.contexts().slots(firstAttempt).getString(OpsRunner.PRIOR_FINDINGS_SLOT, ""),
+                "新任务不继承旧任务的主张编号（否则会出现「主张变更 #1」式的跨问题修正）");
+        assertEquals(AgentTaskState.Status.SUSPENDED, tasks.statusOf(task2),
+                "新任务走到确认门挂起（新前提要用户确认，attempt 1 不跳过确认门）");
     }
 
     /** 目标切换判据（确定性，不耗模型）：只在出现**不同**的接口路径 / traceId 时成立。 */
@@ -400,6 +415,50 @@ class OpsRunnerTaskTest {
                 "出现不同的接口路径 → 换目标");
         assertTrue(OpsSlotCatalog.targetShifted(slots, "换成 traceId 6a487cfbf8aa3604bbb204f2c3958bff 看看"),
                 "出现不同的 traceId → 换目标");
+    }
+
+    /**
+     * 目标切换判据的标识泛化（2026-10-14）：traceId（hex）与业务键（orderNo/requestId）
+     * 统一为同一类"唯一性标识"——真实排障里用户手上更常见的恰恰是业务键。
+     * 形态判据用统计特征（含字母与数字的 6-64 位 token），不写死任何前缀。
+     */
+    @Test
+    void 目标切换判据_标识泛化_业务键触发_非标识不触发() {
+        Map<String, String> slots = Map.of(
+                "interface", "/api/invoice/reverse",
+                "trace_id", "126ed9a47866214d40c8fd996edb8c2d",
+                "environment", "prod");
+        assertTrue(OpsSlotCatalog.targetShifted(slots, "orderNo ORD0c4b70f4 也报错了，帮我看看"),
+                "业务键形态的标识与已确立值不同 → 换目标（2026-10-14 两个独立问题互相污染的根因）");
+        assertFalse(OpsSlotCatalog.targetShifted(Map.of("trace_id", "ORD53f64352"),
+                        "orderNo ORD53f64352 还是失败"),
+                "同一业务键（大小写不同）仍属原目标");
+        assertFalse(OpsSlotCatalog.targetShifted(slots, "请带上 traceId 与修正后的报文再反馈"),
+                "「traceId」是纯字母词（无数字），不构成标识值");
+        assertFalse(OpsSlotCatalog.targetShifted(slots, "报错时间是 2026-09-20 下午三点"),
+                "日期时间（无字母）不触发——纯数字与日期无法可靠区分，宁可漏不可误");
+        assertFalse(OpsSlotCatalog.targetShifted(slots, "错误码 00412345 是什么意思"),
+                "纯数字串保守不判（可能是日期/金额/编号，歧义太大）");
+    }
+
+    /** 新任务沿用条件槽：环境/时间/现象搬走，目标标识与故障观测一律不搬。 */
+    @Test
+    void 新任务沿用条件槽_不搬目标痕迹() {
+        Map<String, String> old = new LinkedHashMap<>();
+        old.put("environment", "prod");
+        old.put("time", "2026-10-14T08:37~2026-10-14T09:08");
+        old.put("symptoms", "下单失败");
+        old.put("trace_id", "126ed9a47866214d40c8fd996edb8c2d");
+        old.put("interface", "/api/invoice/reverse");
+        old.put("payload", "{\"orderNo\":\"ORD96d853f0\"}");
+
+        Map<String, String> carry = OpsSlotCatalog.carryOverSlots(old);
+        assertEquals(3, carry.size());
+        assertEquals("prod", carry.get("environment"));
+        assertFalse(carry.containsKey("trace_id"), "目标标识不沿用");
+        assertFalse(carry.containsKey("interface"), "目标标识不沿用");
+        assertFalse(carry.containsKey("payload"), "旧故障观测不沿用");
+        assertEquals(Map.of(), OpsSlotCatalog.carryOverSlots(null), "无旧任务 → 无沿用");
     }
 
     /** P1.5：关联背景渲染——不带 [#n] 编号（防否定标错对象）、单条 200 截断、空列表空串。 */

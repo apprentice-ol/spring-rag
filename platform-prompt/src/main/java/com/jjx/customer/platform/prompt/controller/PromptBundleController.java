@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 import java.util.Map;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 /**
  * Prompt 能力包管理 API（P2：console 组包/发布/绑定后端）。
@@ -25,12 +26,14 @@ import java.util.Map;
 @RestController
 @RequestMapping("/prompt-bundle")
 @RequiredArgsConstructor
+@PreAuthorize("hasAuthority('prompt:bundle:manage')")
 public class PromptBundleController {
 
     private final PromptBundleService bundleService;
 
     /** 包列表。 */
     @GetMapping("/list")
+    @PreAuthorize("hasAuthority('prompt:bundle:list')")
     public List<PromptBundleService.BundleView> list() {
         return bundleService.listBundles();
     }
@@ -49,6 +52,7 @@ public class PromptBundleController {
 
     /** release 历史（新→旧，items 为 {key: versionNo}，供前端展示包里装了什么）。 */
     @GetMapping("/{bundleId}/releases")
+    @PreAuthorize("hasAuthority('prompt:bundle:list')")
     public List<PromptBundleService.ReleaseView> releases(@PathVariable Long bundleId) {
         return bundleService.releaseViews(bundleId);
     }
@@ -82,6 +86,7 @@ public class PromptBundleController {
 
     /** 全部绑定视图。 */
     @GetMapping("/bindings")
+    @PreAuthorize("hasAuthority('prompt:bundle:list')")
     public List<PromptBindingEntity> bindings() {
         return bundleService.bindings();
     }

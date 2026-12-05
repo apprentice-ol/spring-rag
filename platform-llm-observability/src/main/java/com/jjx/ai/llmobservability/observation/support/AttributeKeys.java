@@ -100,13 +100,25 @@ public final class AttributeKeys {
     /** 响应 completion 原文（同上；Spring AI 1.1.x 需自行补写）。 */
     public static final String GEN_AI_COMPLETION = "gen_ai.completion";
 
-    // ==================== 自定义 step 级 IO（既有约定，保持稳定） ====================
+    // ==================== 自定义 step 级 IO ====================
 
-    /** step 输入字段（非 OTel 标准；OpenObserve Trace Input/Output 面板读取）。 */
-    public static final String STEP_INPUT = "input";
+    /**
+     * step 级输入摘要（生态无标准；与 {@link #step()} 同一命名空间，OpenObserve 拍平为 {@code {ns}_step_input}）。
+     *
+     * <p>不用裸 {@code input} / {@code output}：OpenObserve 把带 {@code input} 属性的 span 当成 LLM 调用——
+     * 搬进 {@code gen_ai.input/output.messages}，再补 {@code gen_ai.operation.name=span}、token=0、成本 0
+     * 这组占位值。业务步骤不是模型调用，不该占这组键（2026-12-05 实测：一条对话 trace 71 个 span 里
+     * 29 个带消息属性，共 1.5 MB，去重步骤的入参就有 233 KB）。Langfuse 一侧由 SpanAttributeKeyMapper
+     * 追加 {@code langfuse.observation.input}，步骤输入输出在那边照常可见。</p>
+     */
+    public static String stepInput() {
+        return namespace + ".step.input";
+    }
 
-    /** step 输出字段（非 OTel 标准；同上）。 */
-    public static final String STEP_OUTPUT = "output";
+    /** step 级输出摘要（同上；OpenObserve 拍平为 {@code {ns}_step_output}）。 */
+    public static String stepOutput() {
+        return namespace + ".step.output";
+    }
 
     private static volatile String namespace = "telemetry";
 

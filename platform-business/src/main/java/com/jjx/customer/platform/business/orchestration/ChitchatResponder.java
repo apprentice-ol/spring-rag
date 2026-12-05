@@ -1,7 +1,7 @@
 package com.jjx.customer.platform.business.orchestration;
 
 import com.jjx.ai.llmobservability.observation.logging.TelemetryLogger;
-import com.jjx.customer.platform.business.runtime.DegradeGuard;
+import com.jjx.customer.platform.cache.DegradeGuard;
 import com.jjx.customer.platform.delivery.DeliveryPort;
 import com.jjx.customer.platform.delivery.DeliveryPortFactory;
 import com.jjx.customer.platform.knowledge.answer.KnowledgeAnswerService;

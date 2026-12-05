@@ -145,7 +145,15 @@ public class OpsRunner {
      * @param sessionId    会话标识（非空 = 出口落澄清会话；REST 单轮为 null）
      */
     public OpsAnswer run(String question, Map<String, String> sessionSlots, String sessionId) {
-        AgentTaskState task = (sessionId == null || sessionId.isBlank()) ? null : ensureTask(sessionId);
+        AgentTaskState task;
+        Map<String, String> carriedSlots = Map.of();
+        if (sessionId == null || sessionId.isBlank()) {
+            task = null;
+        } else {
+            TaskRef ref = ensureTask(sessionId, question);
+            task = ref.task();
+            carriedSlots = ref.carriedSlots();
+        }
         // 任务内直答（2026-09-20）：CONCLUDED 任务上「对结论的提问」不进 SOP——读投影单次直答。
         // P1 配额检查在分类调用**之前**：超限轮零 LLM 消耗，回固定文案而非降级重跑
         //（重跑更贵，降级正中滥用）；判 rerun / 应答失败照旧落回下方重跑路径（不劣化）。
@@ -164,7 +172,16 @@ public class OpsRunner {
                 return direct.get();
             }
         }
-        RunResult result = execute(question, sessionSlots, task);
+        // 新目标另开新任务时，条件槽（环境/时间/现象）从旧任务沿用——"在什么条件下查"与排查目标无关；
+        // 本轮传入的槽优先于沿用值
+        Map<String, String> effectiveSlots = sessionSlots;
+        if (!carriedSlots.isEmpty()) {
+            effectiveSlots = new LinkedHashMap<>(carriedSlots);
+            if (sessionSlots != null) {
+                effectiveSlots.putAll(sessionSlots);
+            }
+        }
+        RunResult result = execute(question, effectiveSlots, task);
         OutcomeKind kind = RunOutcomeMapper.kindOf(result);
         if (task != null) {
             if (kind == OutcomeKind.CANCELLED) {
@@ -261,20 +278,47 @@ public class OpsRunner {
         return session.isPresent();
     }
 
+    /** {@link #ensureTask} 的产物：任务 + 新目标另开新任务时要沿用的条件槽（其余场景为空）。 */
+    private record TaskRef(AgentTaskState task, Map<String, String> carriedSlots) {
+
+        static TaskRef of(AgentTaskState task) {
+            return new TaskRef(task, Map.of());
+        }
+    }
+
     /**
      * 取该对话可沿用的任务，没有就新建。
      *
      * <p>「可沿用」含 {@code CONCLUDED}——<b>这是"诊断出结论后追问，上下文全丢"的修复点</b>：
      * 旧实现把收尾当成会话结束（置 DONE 且只认 AWAITING_USER），追问时既恢复不了也带不走槽位。</p>
      *
+     * <p><b>例外：已收尾任务收到"新的排查目标"（{@link OpsSlotCatalog#targetShifted}）= 新的诊断
+     * 需求，不是对结论的追问——另开新任务。</b>复用旧任务会让本轮继承其主张编号（被当成
+     * "上一轮判断"整体取代/修正），2026-10-14 实测两个独立问题互相 SUPERSEDE、旧故障证据
+     * 混进新目标。新任务主张台账从零起（同会话早前任务的 related 背景仍会带、不带编号），
+     * 条件槽（环境/时间/现象）经 {@link OpsSlotCatalog#carryOverSlots} 沿用不丢语境。
+     * {@code SUSPENDED} 任务不适用——它明确在等用户回答，"归入 + 清旧目标槽"是既有语义。</p>
+     *
      * <p>创建失败直接抛：任务没有归属就无处回写结论，继续跑只会产出一份无法落地的诊断。</p>
      *
      * @param conversationId 对话标识
-     * @return 任务状态
+     * @param question       本轮用户消息（新目标判定用）
+     * @return 任务与需沿用的条件槽
      */
-    private AgentTaskState ensureTask(String conversationId) {
-        AgentTaskState task = taskService.findActive(conversationId)
-                .orElseGet(() -> taskService.create(conversationId, AgentCatalog.OPS.id()));
+    private TaskRef ensureTask(String conversationId, String question) {
+        AgentTaskState active = taskService.findActive(conversationId).orElse(null);
+        if (active != null && active.status() == AgentTaskState.Status.CONCLUDED
+                && OpsSlotCatalog.targetShifted(active.slots(), question)) {
+            log.info("[ops] 已收尾任务收到新目标（换标识/接口），另开新任务：conversationId={}, 原 taskId={}",
+                    conversationId, active.taskId());
+            return new TaskRef(create(conversationId), OpsSlotCatalog.carryOverSlots(active.slots()));
+        }
+        return TaskRef.of(active != null ? active : create(conversationId));
+    }
+
+    /** @return 新建任务（失败直接抛——没有归属就无处回写结论）。 */
+    private AgentTaskState create(String conversationId) {
+        AgentTaskState task = taskService.create(conversationId, AgentCatalog.OPS.id());
         if (task == null) {
             throw new IllegalStateException("诊断任务创建失败，请稍后重试");
         }

@@ -30,7 +30,7 @@ import com.jjx.customer.platform.ingestion.engine.parser.model.ParagraphBlock;
 import com.jjx.customer.platform.ingestion.engine.parser.model.ParsedDocument;
 import com.jjx.customer.platform.ingestion.engine.parser.model.Provenance;
 import com.jjx.customer.platform.ingestion.engine.parser.model.TableBlock;
-import com.jjx.customer.platform.storage.domian.dto.StoredFileDTO;
+import com.jjx.customer.platform.storage.domain.dto.StoredFileDTO;
 import com.jjx.customer.platform.storage.service.FileStorageService;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;

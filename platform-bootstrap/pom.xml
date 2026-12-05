@@ -17,40 +17,27 @@
 
     <dependencies>
         <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-eval</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-delivery</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-business</artifactId><version>${project.version}</version></dependency>
-        <!-- 收口模块（控制台视图 / ping / AgentRegistry / 全局异常）：拆分时曾遗漏，
-             导致 /console/overview、/ping/health、/agent/registry 404（前端控制台页与后端脱节） -->
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-console</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-storage</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-ingestion</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-prompt</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-cache</artifactId><version>${project.version}</version><type>test-jar</type><scope>test</scope></dependency>
+        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-common</artifactId><version>${project.version}</version><type>test-jar</type><scope>test</scope></dependency>
 
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-cache</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-knowledge</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-observe</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-shared</artifactId><version>${project.version}</version></dependency>
         <!-- 内部依赖 -->
+        <!-- 鉴权域（2026-12-03 RBAC 改造）：Spring Security 装配、JWT、登录与系统管理接口都在这里 -->
         <dependency>
             <groupId>com.jjx.customer</groupId>
-            <artifactId>platform-common</artifactId>
+            <artifactId>platform-auth</artifactId>
+            <version>${project.version}</version>
         </dependency>
         <!-- 新 agent 内核（源码并入，groupId 保持上游 com.agentframework） -->
         <dependency>
             <groupId>com.jjx.customer</groupId>
             <artifactId>platform-agent-core</artifactId>
         </dependency>
-        <!-- 公共可观测组件（@TraceStep/Telemetry/TelemetryLogger/sink链/传播，Starter 自动装配） -->
+        <!-- 公共可观测组件（@TraceStep/Telemetry/TelemetryLogger/sink链/传播/OpenObserve+Langfuse 后端适配，Starter 自动装配） -->
         <dependency>
             <groupId>com.jjx.customer</groupId>
             <artifactId>platform-llm-observability</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- 具体后端适配：OpenObserve + Langfuse 配置、直连 exporter 与 OTLP bridge -->
-        <dependency>
-            <groupId>com.jjx.customer</groupId>
-            <artifactId>platform-llm-observability-backends</artifactId>
             <version>${project.version}</version>
         </dependency>
 
@@ -89,6 +76,12 @@
         <dependency>
             <groupId>org.springframework.ai</groupId>
             <artifactId>spring-ai-starter-mcp-client</artifactId>
+        </dependency>
+
+        <!-- Spring AI：MCP server（对外暴露 platform-knowledge 等标准 MCP 工具端点） -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-mcp-server-webmvc</artifactId>
         </dependency>
 
         <!-- Spring AI：会话记忆（JDBC，落到 PG） -->
@@ -236,6 +229,24 @@
         </dependency>
     </dependencies>
 
+    <profiles>
+        <profile>
+            <id>with-business</id>
+            <activation>
+                <property>
+                    <name>!scaffoldOnly</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>com.jjx.customer</groupId>
+                    <artifactId>platform-business</artifactId>
+                    <version>${project.version}</version>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
+
     <build>
         <plugins>
             <!-- 跳过 Spring Boot repackage：产瘦 jar（业务类在 jar 根，无 BOOT-INF），
@@ -250,7 +261,7 @@
             </plugin>
             <!-- 依赖外置：mvn package 时把 runtime 依赖拷到 target/lib/（lib 外置部署模式，
                  pom 不动 lib 就不变，镜像只重 build 一次；业务代码只换瘦 jar + restart） -->
-            <!-- 把本项目 14 个模块（com.jjx.customer）的类合并进启动 jar：
+            <!-- 把本项目全部内部模块（com.jjx.customer）的类合并进启动 jar：
                  部署只需传**一个 jar**（约 5MB：全部业务代码 + 前端），第三方依赖仍在 lib/ 外置
                  （pom 不变就不用重传）。替代此前的「薄 jar + lib 里的模块 jar」两处都要更新的模式。 -->
             <plugin>
@@ -278,8 +289,14 @@
                                     </excludes>
                                 </filter>
                             </filters>
-                            <!-- 无需 transformer：模块 jar 里只有 class + agent/schemas 资源，
-                                 没有 META-INF/services / spring.factories 之类需要合并的多份同名文件 -->
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                    <resource>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</resource>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                    <resource>META-INF/spring.factories</resource>
+                                </transformer>
+                            </transformers>
                         </configuration>
                     </execution>
                 </executions>

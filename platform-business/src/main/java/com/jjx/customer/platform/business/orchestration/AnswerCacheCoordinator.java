@@ -6,13 +6,16 @@ import com.jjx.customer.platform.business.engine.PromptFingerprintResolver;
 import com.jjx.customer.platform.cache.CacheFrequencyPolicy;
 import com.jjx.customer.platform.cache.CacheProperties;
 import com.jjx.customer.platform.cache.CacheStore;
+import com.jjx.customer.platform.cache.DocumentVersionStamp;
 import com.jjx.customer.platform.cache.FrequencyTracker;
 import com.jjx.customer.platform.delivery.DeliveryPortFactory;
+import com.jjx.customer.platform.document.AccessScope;
+import com.jjx.customer.platform.document.DocumentAccessResolver;
 import com.jjx.customer.platform.knowledge.retrieval.CacheKeys;
-import com.jjx.customer.platform.knowledge.retrieval.DocumentVersionStamp;
 import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
 import com.jjx.customer.platform.knowledge.retrieval.SemanticAnswerCache;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -38,25 +41,54 @@ public class AnswerCacheCoordinator<S> {
     private final DocumentVersionStamp docverStamp;
     private final PromptFingerprintResolver promptFingerprintResolver;
     private final DeliveryPortFactory<S> deliveryPortFactory;
+    private final ObjectProvider<DocumentAccessResolver> accessResolverProvider;
 
     /** 答案缓存载荷（Jackson record 构造器绑定；messageId 用于 exact 命中时联动语义记录计数，旧载荷无此字段反序列化为 null）。 */
     record CachedAnswer(String answer, String citationsJson, String paradigm, Long messageId) {
     }
 
+    /** 解析当前登录用户的可见范围指纹（无 Provider 实现时退回 "all"）。 */
+    public String resolveScopeKey() {
+        DocumentAccessResolver resolver = null;
+        if (accessResolverProvider != null) {
+            resolver = accessResolverProvider.getIfAvailable();
+        }
+        if (resolver == null) {
+            return "all";
+        }
+        AccessScope scope = resolver.resolveCurrentUserScope();
+        if (scope == null) {
+            return "all";
+        }
+        return scope.scopeKey();
+    }
+
     /** 缓存 key；层未启用或 docver 不可用（Redis 挂）返回 null = 本轮不读不写。
-     *  key 含 prompt 内容指纹（改任一层 prompt ⇒ 自动失效，F6 验收口径）。 */
+     *  key 含 prompt 内容指纹与当前用户可见范围指纹。 */
     public String answerCacheKey(String question, SearchContext searchCtx, String paradigm) {
+        return answerCacheKey(question, searchCtx, paradigm, resolveScopeKey());
+    }
+
+    /** 缓存 key（显式范围指纹版本）；层未启用、docver 不可用或 0 可见文档（scopeKey="none"）返回 null。 */
+    public String answerCacheKey(String question, SearchContext searchCtx, String paradigm, String scopeKey) {
         if (!cacheProperties.isEnabled() || !cacheProperties.getAnswer().isEnabled()) {
             return null;
         }
-        String collectionKey = searchCtx.getCollectionId() == null
-                ? DocumentVersionStamp.ALL_COLLECTIONS : String.valueOf(searchCtx.getCollectionId());
+        if ("none".equals(scopeKey)) {
+            return null;
+        }
+        String collectionKey;
+        if (searchCtx.getCollectionId() == null) {
+            collectionKey = DocumentVersionStamp.ALL_COLLECTIONS;
+        } else {
+            collectionKey = String.valueOf(searchCtx.getCollectionId());
+        }
         long version = docverStamp.current(collectionKey);
         if (version < 0) {
             return null;
         }
         return CacheKeys.answerKey(question, paradigm, version,
-                promptFingerprintResolver.promptHash(paradigm));
+                promptFingerprintResolver.promptHash(paradigm), scopeKey);
     }
 
     /** 频率观察（窗口内首次出现的问题不写 exact 缓存——长尾防污染——出现满阈值才写）。 */
@@ -111,9 +143,23 @@ public class AnswerCacheCoordinator<S> {
      */
     public boolean replaySemanticIfHit(String ruleNormalized, String paradigm, String answerCacheKey,
                                        String conversationId, S sink, String otelTraceId) {
+        return replaySemanticIfHit(ruleNormalized, paradigm, answerCacheKey,
+                conversationId, sink, otelTraceId, resolveScopeKey());
+    }
+
+    /**
+     * 语义层（显式范围指纹版本）：0 可见文档（scopeKey="none"）直接跳过语义缓存。
+     *
+     * @return true = 语义命中已重放，调用方直接 return
+     */
+    public boolean replaySemanticIfHit(String ruleNormalized, String paradigm, String answerCacheKey,
+                                       String conversationId, S sink, String otelTraceId, String scopeKey) {
+        if ("none".equals(scopeKey)) {
+            return false;
+        }
         if (cacheProperties.isEnabled() && cacheProperties.getSemantic().isEnabled()) {
             Optional<SemanticAnswerCache.SemanticHit> hit = semanticAnswerCache.lookup(
-                    ruleNormalized, paradigm, promptFingerprintResolver.promptHash(paradigm));
+                    ruleNormalized, paradigm, promptFingerprintResolver.promptHash(paradigm), scopeKey);
             if (hit.isPresent() && replayAnswer(hit.get().answer(), hit.get().citationsJson(),
                     conversationId, sink, otelTraceId, paradigm)) {
                 if (answerCacheKey != null) {
@@ -158,7 +204,18 @@ public class AnswerCacheCoordinator<S> {
      */
     public void storeAnswer(String answerCacheKey, String answer, String citationsJson,
                             String paradigm, String normalizedQuestion, Long messageId, boolean cacheable) {
-        if (!cacheable) {
+        storeAnswer(answerCacheKey, answer, citationsJson, paradigm, normalizedQuestion,
+                messageId, cacheable, resolveScopeKey());
+    }
+
+    /**
+     * 流式回答收尾的缓存写回（显式范围指纹版本，供无 CurrentUserHolder 的异步落库线程使用）：
+     * 0 可见文档（scopeKey="none"）或不可缓存轮次直接跳过两层写回。
+     */
+    public void storeAnswer(String answerCacheKey, String answer, String citationsJson,
+                            String paradigm, String normalizedQuestion, Long messageId,
+                            boolean cacheable, String scopeKey) {
+        if (!cacheable || "none".equals(scopeKey)) {
             return;
         }
         if (answerCacheKey != null && StringUtils.hasText(answer)) {
@@ -172,6 +229,6 @@ public class AnswerCacheCoordinator<S> {
             }
         }
         semanticAnswerCache.store(normalizedQuestion, answer, citationsJson,
-                paradigm, promptFingerprintResolver.promptHash(paradigm), messageId);
+                paradigm, promptFingerprintResolver.promptHash(paradigm), messageId, scopeKey);
     }
 }

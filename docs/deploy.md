@@ -27,18 +27,18 @@ cd /d/04_projects/20_springai-rag
 bash scripts/build-local.sh
 ```
 
-三步自动完成：前端 `npm run build` → dist 拷进 jar 的 `static/` → `mvn package`。产物：
+三步自动完成：前端 `pnpm build`（`frontend-vben/`，产物 `apps/web-antd/dist/`）→ dist 拷进 jar 的 `static/` → `mvn package`。产物：
 
 ```
-platform-bootstrap/target/platform-bootstrap-0.0.1-SNAPSHOT.jar   app.jar ~3.2MB
-   ← **全部业务代码**（maven-shade 已把 14 个 platform-* 模块合并进来）+ 前端 static
-platform-bootstrap/target/lib/                          380 个 jar ~252MB（**仅第三方依赖**）
+platform-bootstrap/target/platform-bootstrap-0.0.1-SNAPSHOT.jar   app.jar 约 4MB
+   ← **全部业务代码**（maven-shade 已把 8 个 com.jjx.customer 模块合并进来）+ 前端 static
+platform-bootstrap/target/lib/                          第三方依赖（**仅第三方依赖**）
 ```
 
-> **部署只需传这 1 个 jar**（约 3.2MB）。`lib/` 只有第三方依赖，pom 不变就不用重传。
+> **部署只需传这 1 个 jar**（约 4MB）。`lib/` 只有第三方依赖，pom 不变就不用重传。
 > 服务器上若残留旧的 `lib/platform-*.jar` 也不影响——Dockerfile 的 classpath 已把 `app.jar` 放在前面。
 
-> 前置：JDK 21（`D:/03_developtools/02_jdk/ms-21.0.11`）+ Node.js。产物路径在 build-local.sh 内写死，换机器改脚本头部。
+> 前置：JDK 21（`D:/03_developtools/02_jdk/ms-21.0.11`）+ Node.js 22.18+ 与 pnpm 10+（前端在 `frontend-vben/`，首次先在里面 `pnpm install`）。产物路径在 build-local.sh 内写死，换机器改脚本头部。
 
 ## 二、首次部署（服务器从零开始）
 
@@ -66,6 +66,9 @@ cp .env.example .env && vim .env
 | `BAILIAN_API_KEY` | ✅ | embedding / rerank / VLM 共用 |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` 等 8 个账号变量 | ❌ | 留空回退默认值；要改密码才填（见 .env.example） |
 | `LANGFUSE_AUTH` 等 | ❌ | 服务器版用不到（本地 collector 专用） |
+| `RAG_AUTH_ENABLED` + `RAG_AUTH_JWT_SECRET` + `RAG_AUTH_ADMIN_PASSWORD` / `RAG_AUTH_USER_PASSWORD` | 对外部署 ✅ | 平台登录（Spring Security + RBAC）。不设 = 免登态，**任何能访问到 9081 的人都是管理员**。开启后固定填一个 JWT 密钥；初始 `admin` / `user` 只在用户表为空的首次启动时按这两个密码创建，之后在页面「系统管理」里维护 |
+| `RAG_AUTH_LOGIN_PREFILL` | 内部 / 演示环境可选 | 默认 `false`。设 `true` 时登录页默认填好 `user` 的账号密码（经公开接口 `/system/bootstrap` 下发，**能打开登录页的人都能看到**）；在系统管理里改过该账号的密码后自动停止下发 |
+| `MCP_SERVER_API_KEY` / `MCP_SERVER_API_KEY_OBSERVABILITY_TOOLS` | ❌ | `/api/rag/mcp` 的访问 Key（不配 = 不做 Key 校验，鉴权开启时仍要平台 JWT）；后一个默认 `false`，控制 API Key 服务身份能否调 `oo_*` 诊断工具 |
 
 ### 3. 上传构建产物（本地执行）
 
@@ -104,6 +107,10 @@ ssh root@<SERVER_IP> 'rm -f /etc/nginx/conf.d/default.conf && nginx -t && system
 | `/storage/` | `127.0.0.1:9000`（RustFS 容器） | 图片等对象存储公网地址 `http://<IP>/storage/customer-platform-assets/{key}` | 端口随 `.env` 的 `RUSTFS_PORT` 同步改 |
 
 不配 `/storage/`：文档入库正常，但前端图片不显示；不配 `/api/rag/`：`http://<IP>/` 打不开前端。用别的端口方案就改 `.env` 的 `RUSTFS_PORT` 并同步 `RAG_STORAGE_S3_PUBLIC_URL`。
+
+> **80 端口上已经有别的站点时**（2026-12-05 实测：同一台服务器的 `/quiz/`、`/api/` 已指向另外两个项目）：不要再放第二个 `server` 段（`server_name` 相同时只有第一个生效），把 `docker/nginx/springai-rag.locations.conf` 里的两段 `location` 并进现有站点的 `server { }`。`/api/rag/`、`/storage/` 前缀更长，nginx 按最长前缀匹配，原有路径不受影响；合并与回退步骤写在该文件头部（先备份，`nginx -t` 通过再 reload）。文档上传要的 `client_max_body_size 200m` 写在 `/api/rag/` 这一段里，不会放宽别的站点。
+>
+> **内存**：这台机器 2 核 3.7G 且没有 swap，本项目整套（app、OpenObserve、postgres、rustfs、redis）预估占 1.6~2.3G，和别的项目并存时按下面「加 swap」一节先加 2G swap，否则入库 / 评测跑批的内存尖峰可能触发系统级 OOM、误杀旁边的容器。
 
 > 重装系统后 nginx 配置会随盘丢失，2026-10-12 那次重装即靠本仓库归档文件恢复。
 

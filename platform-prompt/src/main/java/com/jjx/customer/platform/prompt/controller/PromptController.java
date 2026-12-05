@@ -3,12 +3,8 @@ package com.jjx.customer.platform.prompt.controller;
 import com.jjx.customer.platform.prompt.entity.PromptVersionEntity;
 import com.jjx.customer.platform.prompt.service.PromptAssetService;
 import lombok.RequiredArgsConstructor;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 import java.util.Map;
@@ -25,30 +21,35 @@ import java.util.Map;
 @RestController
 @RequestMapping("/prompt")
 @RequiredArgsConstructor
+@PreAuthorize("hasAuthority('prompt:template:manage')")
 public class PromptController {
 
     private final PromptAssetService promptAssetService;
 
     /** key 列表（含当前版本号 + 是否与 classpath 代码有差异）。 */
     @GetMapping("/keys")
+    @PreAuthorize("hasAuthority('prompt:template:list')")
     public List<PromptAssetService.PromptKeyView> keys() {
         return promptAssetService.listKeys();
     }
 
     /** 代码与线上差异清单（开发改码未收编的 prompt）。 */
     @GetMapping("/code-drift")
+    @PreAuthorize("hasAuthority('prompt:template:list')")
     public Map<String, Object> codeDrift() {
         return Map.of("driftedKeys", promptAssetService.codeDrift());
     }
 
     /** 版本时间线（新→旧）。 */
     @GetMapping("/versions")
+    @PreAuthorize("hasAuthority('prompt:template:list')")
     public List<PromptVersionEntity> versions(@RequestParam String key) {
         return promptAssetService.versions(key);
     }
 
     /** 版本内容（回滚/编辑预填与双栏 diff 预取）。no 缺省 = 当前版本。 */
     @GetMapping("/version")
+    @PreAuthorize("hasAuthority('prompt:template:list')")
     public PromptVersionEntity version(@RequestParam String key,
                                        @RequestParam(required = false) Integer no) {
         if (no == null) {
@@ -56,13 +57,14 @@ public class PromptController {
             if (versions.isEmpty()) {
                 throw new IllegalArgumentException("该 prompt 暂无版本: " + key);
             }
-            return versions.get(0);
+            return versions.getFirst();
         }
         return promptAssetService.version(key, no);
     }
 
     /** 双版本 diff 预取（一次拿两份内容，逐行 diff 由前端渲染）。 */
     @GetMapping("/diff")
+    @PreAuthorize("hasAuthority('prompt:template:list')")
     public Map<String, Object> diff(@RequestParam String key,
                                     @RequestParam int from, @RequestParam int to) {
         return Map.of(

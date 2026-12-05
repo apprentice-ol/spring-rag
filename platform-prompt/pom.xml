@@ -7,8 +7,8 @@
     <description>Prompt 域：资产化 / 版本管理 / 能力包与绑定 / 三层快照装配</description>
     <dependencies>
         <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-common</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-shared</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>com.jjx.customer</groupId><artifactId>platform-agent-core</artifactId><version>${project.version}</version></dependency>
+        <!-- 仅用 @PreAuthorize 注解（2026-12-03 RBAC）：服务层与数据层不得引用 Spring Security 的任何类 -->
+        <dependency><groupId>org.springframework.security</groupId><artifactId>spring-security-core</artifactId></dependency>
         <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
         <dependency><groupId>com.baomidou</groupId><artifactId>mybatis-plus-spring-boot3-starter</artifactId><version>${mybatis-plus.version}</version></dependency>
         <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId></dependency>

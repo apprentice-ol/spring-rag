@@ -215,10 +215,13 @@ public class ChatOrchestrator<S> {
         // ========== 6.5 答案缓存两级查询（exact → 语义）：同问题或同义问题直接重放，省检索+生成整链。
         // 到达此处的前置条件（needsRetrieval && !needsDiagnose && !resumed && traceId==null）由前面各 return 保证。
         // 频率准入：窗口内首次出现的问题不写 exact 缓存（长尾防污染），出现满阈值才写 ==========
+        // 在请求线程（持有 CurrentUserHolder）解析一次可见范围指纹，透传给两级答案缓存与异步流式落库回调
+        String scopeKey = answerCacheCoordinator.resolveScopeKey();
         // exact key 用规则归一化问题（读写同源，吃掉空格/标点/全半角变体）
-        String answerCacheKey = cacheable
-                ? answerCacheCoordinator.answerCacheKey(ruleNormalized, searchCtx, paradigm)
-                : null;
+        String answerCacheKey = null;
+        if (cacheable) {
+            answerCacheKey = answerCacheCoordinator.answerCacheKey(ruleNormalized, searchCtx, paradigm, scopeKey);
+        }
         if (answerCacheKey != null) {
             long freq = answerCacheCoordinator.observe(answerCacheKey);
             if (answerCacheCoordinator.tryReplayCachedAnswer(answerCacheKey, freq, conversationId, sink,
@@ -231,7 +234,7 @@ public class ChatOrchestrator<S> {
         }
         // 语义层：同义不同字面的问题（exact 的频率计数被变体分散，正是语义缓存的靶子）
         if (cacheable && answerCacheCoordinator.replaySemanticIfHit(ruleNormalized, paradigm, answerCacheKey,
-                conversationId, sink, otelTraceId)) {
+                conversationId, sink, otelTraceId, scopeKey)) {
             return;
         }
 
@@ -296,7 +299,7 @@ public class ChatOrchestrator<S> {
         // ========== 10. 构建上下文 + 流式回答 ==========
         log.info("[对话编排] 开始流式回答, 上下文共 {} 条", chunks.size());
         ragAnswerStreamer.streamRagResponse(question, conversationId, chunks, sink, startTime,
-                paradigm, trace, otelTraceId, answerCacheKey, ruleNormalized, history, cacheable);
+                paradigm, trace, otelTraceId, answerCacheKey, ruleNormalized, history, cacheable, scopeKey);
     }
 
     /**

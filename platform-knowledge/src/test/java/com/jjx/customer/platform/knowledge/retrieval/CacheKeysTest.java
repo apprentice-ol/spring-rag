@@ -1,10 +1,12 @@
 package com.jjx.customer.platform.knowledge.retrieval;
 
+import com.jjx.customer.platform.document.AccessScope;
 import com.jjx.customer.platform.knowledge.retrieval.RetrievalBudget;
 import com.jjx.customer.platform.knowledge.retrieval.SearchContext;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -105,5 +107,40 @@ class CacheKeysTest {
     void hash_null与空串不同key() {
         assertNotEquals(CacheKeys.hash(null, "a"), CacheKeys.hash("", "a"));
         assertEquals(CacheKeys.hash(null, "a"), CacheKeys.hash(null, "a"));
+    }
+
+    @Test
+    void retrievalKey按accessScope隔离_null等价all() {
+        SearchContext nullScope = ctx();
+        SearchContext allScope = ctx();
+        allScope.setAccessScope(AccessScope.all());
+        assertEquals(CacheKeys.retrievalKey(nullScope, 1), CacheKeys.retrievalKey(allScope, 1));
+
+        SearchContext incA = ctx();
+        incA.setAccessScope(AccessScope.include(List.of("d1")));
+        SearchContext incB = ctx();
+        incB.setAccessScope(AccessScope.include(List.of("d2")));
+        SearchContext excA = ctx();
+        excA.setAccessScope(AccessScope.exclude(List.of("d1")));
+
+        assertNotEquals(CacheKeys.retrievalKey(allScope, 1), CacheKeys.retrievalKey(incA, 1));
+        assertNotEquals(CacheKeys.retrievalKey(incA, 1), CacheKeys.retrievalKey(incB, 1));
+        assertNotEquals(CacheKeys.retrievalKey(incA, 1), CacheKeys.retrievalKey(excA, 1));
+    }
+
+    @Test
+    void answerKey按scopeKey隔离_四参重载与空白兜底all() {
+        String fourArg = CacheKeys.answerKey("怎么冲红", "knowledge", 1L, "ph1");
+        String fiveArgAll = CacheKeys.answerKey("怎么冲红", "knowledge", 1L, "ph1", "all");
+        String fiveArgBlank = CacheKeys.answerKey("怎么冲红", "knowledge", 1L, "ph1", "  ");
+        String fiveArgNull = CacheKeys.answerKey("怎么冲红", "knowledge", 1L, "ph1", null);
+        String fiveArgInc = CacheKeys.answerKey("怎么冲红", "knowledge", 1L, "ph1", "inc:abc123");
+        String fiveArgExc = CacheKeys.answerKey("怎么冲红", "knowledge", 1L, "ph1", "exc:abc123");
+
+        assertEquals(fourArg, fiveArgAll);
+        assertEquals(fourArg, fiveArgBlank);
+        assertEquals(fourArg, fiveArgNull);
+        assertNotEquals(fiveArgAll, fiveArgInc);
+        assertNotEquals(fiveArgInc, fiveArgExc);
     }
 }

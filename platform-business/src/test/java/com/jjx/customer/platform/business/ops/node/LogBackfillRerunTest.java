@@ -140,8 +140,10 @@ class LogBackfillRerunTest {
 
         assertFalse(outcome.hit());
         assertTrue(outcome.note().contains("ORD53f64352"), "说明要写清查了哪个关键字，实际=" + outcome.note());
-        // 窗口按人读形态展示（相对短语已换算成绝对窗口）——用户要能对上"我查的是哪一段"
-        assertTrue(outcome.note().contains("2026-09-20 15:44 ~ 18:44"),
+        // 窗口按人读形态展示（相对短语已换算成绝对窗口）——用户要能对上"我查的是哪一段"。
+        // end=18:45 而非 18:44：RelativeTimeParser 对 end 进位到整分（防"报错刚发生就问"的
+        // 最近 60 秒被切在窗外，见其 2026-09-21 注释）——固定时钟 18:44:00 → 进位后 18:45。
+        assertTrue(outcome.note().contains("2026-09-20 15:44 ~ 18:45"),
                 "说明要写清查了哪个窗口（人读形态），实际=" + outcome.note());
         assertTrue(outcome.note().contains("未命中"), "说明要写明没查到，实际=" + outcome.note());
     }
@@ -201,7 +203,8 @@ class LogBackfillRerunTest {
                 contextOf(resumeSlots(), "最近3小时"), confirmed, writes, new java.util.ArrayList<>(),
                 AutonomyPolicy.of("L2"));
 
-        assertTrue(outcome.note().contains("2026-09-20 15:44 ~ 18:44"),
+        // 18:45 = 固定时钟 18:44:00 + end 进位到整分（RelativeTimeParser 的刻意行为）
+        assertTrue(outcome.note().contains("2026-09-20 15:44 ~ 18:45"),
                 "卡片文案不该端出 ISO 原文（T 分隔 + 日期重复），实际=" + outcome.note());
         assertFalse(outcome.note().contains("T15:44"),
                 "不该出现 ISO 原文，实际=" + outcome.note());

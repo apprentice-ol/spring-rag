@@ -61,14 +61,14 @@ public final class ConversationContext {
 
     /** 记 trace 级 output（assistant 回答）。同一请求内多次以最后一次为准。 */
     public void output(Object value) {
-        // 对话级 output 只落根 span（消息数组 + 后端映射）；入口 step 只拿裸 output 键。
-        // 每个 span 每方向一套键：Langfuse 认裸键与 langfuse.observation.*，OpenObserve 面板认裸键，
-        // 双写只会让两列同值重复。
+        // 对话级 output 只落根 span（消息数组 + 后端映射）；入口 step 只拿步骤级的 output 键。
+        // 每个 span 每方向一套键：Langfuse 认 langfuse.observation.* 与映射键，OpenObserve 面板认 gen_ai 消息列，
+        // 双写只会让两列同值重复。入口 step 用带命名空间的步骤键而不是裸 output，免得被 OpenObserve 当成 LLM span。
         emitIo(AttributeKeys.TRACE_OUTPUT, toMessageArray("assistant", value));
         flushGenAiAttributes();
         SpanWriter step = stepWriter;
         if (step != null && value != null) {
-            step.setAttribute(AttributeKeys.STEP_OUTPUT, truncate(String.valueOf(value)));
+            step.setAttribute(AttributeKeys.stepOutput(), truncate(String.valueOf(value)));
         }
     }
 
@@ -95,12 +95,14 @@ public final class ConversationContext {
     }
 
     /**
-     * 鎶婃渶鍐呭眰 LLM span 鐨?GenAI 鍏抽敭灞炴€у鍒跺埌宸茬粦瀹氱殑鍏ュ彛 step span銆?     *
-     * <p>OpenObserve 鐨?traces 璇︽儏/鍒楄〃閫氬父浼氱湅鍏ュ彛 step锛堜緥濡?{@code rag.chat}锛夛紝
-     * 浣?Spring AI 鏍囧噯璇箟鍙妸 {@code gen_ai.request.model}/{@code gen_ai.usage.*} 鍐欏湪鏈€鍐呭眰
-     * {@code chat deepseek-chat} span 涓娿€傝繖閲屽湪 LLM span 缁撴潫鏃剁敱
-     * {@code GenAiAttributePropagationSpanProcessor} 鍥炶皟锛屾妸鏈€鍚庝竴娆＄湡瀹炴ā鍨嬭皟鐢ㄧ殑
-     * model/usage 琛ュ埌鍏ュ彛 step锛岃€屼笉鏀瑰姩鏍囧噯 span 灞傜骇銆?     */
+     * 把最内层 LLM span 的 GenAI 关键属性复制到已绑定的入口 step span。
+     *
+     * <p>OpenObserve 的 traces 详情/列表通常会看入口 step（例如 {@code rag.chat}），
+     * 但 Spring AI 标准语义只把 {@code gen_ai.request.model}/{@code gen_ai.usage.*} 写在最内层
+     * {@code chat deepseek-chat} span 上。这里在 LLM span 结束时由
+     * {@code GenAiAttributePropagationSpanProcessor} 回调，把最后一次真实模型调用的
+     * model/usage 补到入口 step，而不改动标准 span 层级。
+     */
     public void applyGenAiAttributes(Map<String, String> attributes) {
         try {
             if (attributes == null || attributes.isEmpty()) {

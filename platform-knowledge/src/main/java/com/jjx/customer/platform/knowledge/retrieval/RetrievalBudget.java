@@ -24,7 +24,7 @@ public class RetrievalBudget {
     @Builder.Default
     private int candidateLimit = 15;
 
-    /** Rerank 后最终输出给 LLM 的条数，默认 5 */
+    /** Rerank 后最终输出给 LLM 的条数，默认 5；会被 SearchContext.topK 封顶（引擎入口收口） */
     @Builder.Default
     private int contextTopK = 5;
 }
