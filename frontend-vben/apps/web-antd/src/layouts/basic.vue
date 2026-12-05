@@ -54,17 +54,15 @@ const menus = computed(() => {
       text: '修改密码',
     });
   }
-  if (accessStore.accessCodes.includes('chat:chat')) {
-    items.unshift({
-      handler: () => {
-        router.push('/');
-      },
-      icon: MessageSquareCode,
-      text: '返回对话工作台',
-    });
-  }
   return items;
 });
+
+// 有对话权限时，头部常驻一个「返回对话」按钮：原来只在头像下拉菜单里，每次都要先点开头像
+const canBackToChat = computed(() => accessStore.accessCodes.includes('chat:chat'));
+
+function backToChat() {
+  router.push('/');
+}
 
 const avatar = computed(() => {
   return userStore.userInfo?.avatar || preferences.app.defaultAvatar;
@@ -173,6 +171,15 @@ watch(
 <template>
   <BasicLayout @clear-preferences-and-logout="handleLogout">
     <template #user-dropdown>
+      <button
+        v-if="canBackToChat"
+        class="mr-1 inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+        title="返回对话工作台"
+        @click="backToChat"
+      >
+        <MessageSquareCode class="size-4" />
+        <span class="hidden sm:inline">返回对话</span>
+      </button>
       <UserDropdown
         :avatar
         :description="userDescription"

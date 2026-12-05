@@ -2,23 +2,25 @@
 import { computed, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
 
+import { ThemeToggle } from '@vben/layouts';
 import { useAccessStore, useUserStore } from '@vben/stores';
 
-import { message } from 'ant-design-vue';
 import {
   LogoutOutlined,
   SettingOutlined,
   UserOutlined,
 } from '@ant-design/icons-vue';
+import { message } from 'ant-design-vue';
 
-import { useAuthStore } from '#/store';
+import { initChatState } from '#/composables/useChatState';
+import { useIsMobile } from '#/composables/useSplitter';
 import { resolveFirstAdminPath } from '#/router/home';
+import { useAuthStore } from '#/store';
+import { refreshParadigms } from '#/utils/evalShared';
+
 import ChatPanel from './ChatPanel.vue';
 import ChatView from './ChatView.vue';
 import SelectionCopyBar from './SelectionCopyBar.vue';
-import { initChatState } from '#/composables/useChatState';
-import { refreshParadigms } from '#/utils/evalShared';
-import { useIsMobile } from '#/composables/useSplitter';
 
 const router = useRouter();
 const authStore = useAuthStore();
@@ -118,6 +120,8 @@ onMounted(() => {
         <span class="brand-name">RAG 工作台</span>
       </div>
       <div class="header-right">
+        <!-- 日间 / 夜间模式切换：点一下在两种模式间切换，选择会记住（刷新后不丢） -->
+        <ThemeToggle class="header-theme" />
         <button
           v-if="canAccessAdmin"
           class="header-btn"
@@ -212,6 +216,11 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 主题按钮自带内边距，和旁边的文字按钮对齐 */
+.header-theme {
+  margin-right: 2px;
 }
 
 .header-btn {
