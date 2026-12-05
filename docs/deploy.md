@@ -295,7 +295,7 @@ python scripts/deploy-prepare.py
 
 1. **语料关联自检**：父块→文档、子块→文档、评测期望文档→文档，三条 join 必须 100% 对上
 2. **集合重名检查**：重名会让服务器启动时唯一索引创建失败（`init.sql` 的 `CREATE UNIQUE INDEX` 建在已存在的表上）
-3. **生成 `scripts/ensure-schema.sql`**：239 条幂等 ALTER，专治「旧库缺列」
+3. **生成 `scripts/ensure-schema.sql`**：按现状库给每张 `sa_*` 表生成幂等 `ALTER … ADD COLUMN IF NOT EXISTS`，专治「旧库缺列」。每张表的语句包在一段 DO 块里，表还不存在（新表要等应用启动时 `init.sql` 建）就跳过，不会让整份脚本中断；条数随库里列数变化，以脚本输出为准
 4. **导出 `data/deploy/corpus-<日期>.dump`** + `manifest-<日期>.txt`（行数清单）
 5. **导出 `data/deploy/rustfs-<日期>.tgz`**（对象存储两个 bucket；`--skip-storage` 可跳过）
 
@@ -340,7 +340,7 @@ bash scripts/deploy-upgrade.sh
 | 2 | 预检集合重名 | 有重名 → 直接退出并给出待处理清单 |
 | 3 | 结构对齐 | 应用 `ensure-schema.sql`（幂等） |
 | 4 | 导入语料（可选） | TRUNCATE 6 表 → `pg_restore --data-only` → **重置自增序列** |
-| 5 | 导入对象存储（可选） | 解包 `rustfs-*.tgz` 到 `rag-rustfs:/data`（覆盖式，保留服务器原有文件） |
+| 5 | 导入对象存储（可选） | 解包 `rustfs-*.tgz` 到 `rag-rustfs:/data`（覆盖式，保留服务器原有文件）；临时包以 root 身份清理（容器内是非 root 用户，删不掉 `docker cp` 写入的文件），删不掉也不算失败 |
 | 6 | 清缓存 | `sa_cache_answer` + Redis `docver*`（语料换了，旧答案必须失效） |
 | 7 | 重建重启 app | `docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --build app` |
 | 8 | 校验 | health + 行数 + 检索冒烟 |
@@ -348,6 +348,8 @@ bash scripts/deploy-upgrade.sh
 **第 4 步的两个关键点**（都是踩过的坑）：
 - **重置序列**：`--data-only` 不搬序列值，不重置的话下一次文档入库会主键冲突
 - **`--purge-eval-history`**：换了 `sa_eval_item` 后，旧运行记录的 `item_id` 会对不上（逐题明细错位）。
+
+**脚本中途停了怎么续**：先看停在哪一步。第 4 步已经打印「恢复数据」并且行数和 `manifest` 一致时，不要再带 `--corpus` 重跑（会再清空重导一遍），直接 `bash scripts/deploy-upgrade.sh`（不带参数）续跑后面的清缓存、重启、校验；最后一步的检索冒烟在开了鉴权的服务器上拿不到 `citations`（未登录的请求被拒），以登录后的实际提问为准。
   要保留历史运行就接受错位，不要就加这个参数一起清空
 
 ## 4. 验证清单
@@ -399,6 +401,7 @@ docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --bu
 | 应用**启动即失败**，日志有 unique 冲突 | 服务器存在重名集合，`CREATE UNIQUE INDEX uk_sa_doc_collection_name` 失败（`init.sql` 每次启动都跑） | 第 2 步预检会拦下；改名或逻辑删除后重跑 |
 | 导入语料后新文档入库报主键冲突 | `--data-only` 不搬序列 | 第 4 步已自动 `setval` |
 | 换了语料但回答还是旧的 | `sa_cache_answer` 语义缓存 / Redis docver 没清 | 第 6 步已自动清 |
+| 对象存储一步报 `rm: cannot remove '/tmp/rustfs-import.tgz': Operation not permitted`，脚本停在这里 | 2026-12-05 之前的脚本在容器里用非 root 用户删 `docker cp` 写入的临时包，删不掉；数据这时已经解包完成 | 脚本已改（root 身份删、删不掉不中断）。残留的包用 `docker exec -u 0 rag-rustfs rm -f /tmp/rustfs-import.tgz` 清掉，再 `bash scripts/deploy-upgrade.sh` 续跑 |
 | 后台改了 prompt 却不生效 | 服务器**绑定了能力包**时运行时读 DB 版本，classpath 改动被忽略 | 查 `SELECT count(*) FROM sa_prompt_binding;` 非 0 即已绑定 → 需在管理后台重新 release 或解绑 |
 | 新库没有父子分块效果 | `sa_chunk_parent` 是空的，存量向量无 `parent_key` | 走方案 A（搬本地语料）或按原 doc_id 重灌 |
 

@@ -146,17 +146,30 @@ def generate_ensure_schema(db: Db, out_path: Path) -> int:
         "--   只针对 sa_* 业务表；**刻意不带 NOT NULL**（旧表有数据时 NOT NULL 无默认会让 ADD COLUMN 失败中止）。",
         f"-- 生成时间：{datetime.date.today().isoformat()}",
         "-- 用法：docker exec -i <pg容器> psql -U <用户> -d <库> -v ON_ERROR_STOP=1 < scripts/ensure-schema.sql",
+        "--",
+        "-- 每张表的 ALTER 包在一段 DO 块里，表还不存在就跳过：新表（如 sa_doc_acl）由应用启动时的 init.sql 建，",
+        "--   旧服务器先跑本脚本再重启时这张表还没有，裸 ALTER 会让整份脚本在 ON_ERROR_STOP 下中断。",
+        "--   建表体里的列随建表而来，本来就不需要在这里补；表存在时与裸 ALTER 的效果相同。",
         "-- ============================================================",
         "",
     ]
     count = 0
     for table in sorted(by_table):
         lines.append(f"-- {table}")
+        lines.append("DO $$")
+        lines.append("BEGIN")
+        lines.append(f"    IF to_regclass('public.{table}') IS NULL THEN")
+        lines.append(f"        RAISE NOTICE '跳过 {table}：表还不存在，等应用启动建表后再对齐';")
+        lines.append("        RETURN;")
+        lines.append("    END IF;")
         for column, typ, default in by_table[table]:
-            lines.append(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}{default};")
+            lines.append(f"    ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}{default};")
             count += 1
+        lines.append("END $$;")
         lines.append("")
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    # 行尾固定 LF：这份文件会上传到 Linux 服务器执行，Windows 文本模式默认会写成 CRLF
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines))
     return count
 
 

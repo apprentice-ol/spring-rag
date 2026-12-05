@@ -260,7 +260,11 @@ elif ! docker exec "$STORAGE_CONTAINER" sh -c "command -v tar" >/dev/null 2>&1; 
 else
   docker cp "$STORAGE" "$STORAGE_CONTAINER:/tmp/rustfs-import.tgz"
   # 覆盖式解包：同名 key 覆盖，服务器上的其他文件保留（不动它自己的图片资产，避免会话里的图 404）
-  docker exec "$STORAGE_CONTAINER" sh -c "tar xzf /tmp/rustfs-import.tgz -C /data && rm -f /tmp/rustfs-import.tgz"
+  docker exec "$STORAGE_CONTAINER" sh -c "tar xzf /tmp/rustfs-import.tgz -C /data"
+  # 临时包是 docker cp 以 root 放进去的，容器以非 root 用户运行时删不掉（2026-12-05 实测：rm 报 Operation not permitted，
+  # 脚本在这里中断，后面的清缓存和重启都没跑）。改用 root 身份删，删不掉也不算失败。
+  docker exec -u 0 "$STORAGE_CONTAINER" rm -f /tmp/rustfs-import.tgz \
+    || echo "  [!] 临时包没删掉（不影响数据），可稍后清理：docker exec -u 0 $STORAGE_CONTAINER rm -f /tmp/rustfs-import.tgz"
   echo "  已解包到 $STORAGE_CONTAINER:/data（两个 bucket）"
   docker exec "$STORAGE_CONTAINER" sh -c "for b in customer-platform-kb customer-platform-assets; do echo -n \"  \$b: \"; find /data/\$b -type f 2>/dev/null | wc -l; done"
 fi
