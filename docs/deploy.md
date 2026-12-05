@@ -127,6 +127,27 @@ ssh root@<SERVER_IP> 'rm -f /etc/nginx/conf.d/default.conf && nginx -t && system
 > `OO_VIEWER_*` 设置强密码；**OO 管理员密码在首次初始化后改 .env 不生效**（已写入数据卷），
 > 需登录 OO UI → IAM → 用户 → 修改密码。
 
+### 6.1 导入监控仪表盘（RAG 平台监控）
+
+「RAG 平台监控」仪表盘不在 compose 里，由 `scripts/oo_dashboard.py` 写进 OpenObserve（按标题认同一个：没有就新建，有就覆盖）。
+四个标签页：**概览**（对话请求量 / 耗时 / 错误 / LLM 费用卡片 + 趋势）、**对话链路**（最近对话、接口与步骤耗时、慢请求、错误链路）、
+**LLM 与检索**（按模型的调用量 / token / 费用、调用明细、检索通道耗时）、**日志**（级别趋势、类别占比、WARN / ERROR 明细）。
+
+在**本地**执行，从本机连服务器的 OpenObserve（5080 端口）：
+
+```bash
+# 账号在服务器的 .env 里：读进当前 shell 的环境变量，不经过命令行参数、不留在历史里
+eval "$(ssh root@<SERVER_IP> 'grep -E "^(OO_USERNAME|OO_PASSWORD)=" /srv/www/springai-rag/.env' | sed 's/^/export /')"
+OPENOBSERVE_URL=http://<SERVER_IP>:5080/api/default python scripts/oo_dashboard.py --apply --check
+```
+
+- `--check` 逐个面板跑一遍 SQL：能跑通、结果里有面板用到的列才算过（当前时间范围内没数据不算错）。
+- 换环境只要换 `OPENOBSERVE_URL` 和账号；都不传就是本地（`.env` 的 `OPENOBSERVE_URL`，默认 `http://localhost:5080/api/default`）。
+- 数据只来自 OpenObserve 自己的流（链路流 `default`、日志流 `springai_rag_logs`）：全新服务器要等应用跑过对话才有数据，
+  打开时默认看最近 24 小时。
+- 仪表盘格式跟着 OpenObserve 的版本走（v8：分标签页）。这份定义是对着服务器上的 v1.2.0 写并逐页验证过的；
+  本地是 v1.1.2（compose 写的 `latest`，两边拉取时间不同），往本地导入前先确认页面上没有显示异常。
+
 ### 7. 部署验证清单
 
 ```bash
