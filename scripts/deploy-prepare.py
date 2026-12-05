@@ -15,6 +15,10 @@
 用法：
     python scripts/deploy-prepare.py                 # 默认导出语料+评测集
     python scripts/deploy-prepare.py --skip-corpus   # 只做校验 + 生成结构脚本
+    python scripts/deploy-prepare.py --skip-corpus --skip-storage --history
+                                                     # 只导出历史记录（会话 / 评测 / 诊断 / Prompt 资产）：
+                                                     # history-<日期>.dump + history-<日期>.manifest.txt，
+                                                     # 服务器用 deploy-upgrade.sh --history 导入
 """
 from __future__ import annotations
 
@@ -36,6 +40,14 @@ CORPUS_TABLES = ["sa_doc_collection", "sa_document", "sa_chunk_parent",
 # 对象存储里的**原始文件**：库里只有分块文本，文档正文/图片在 RustFS。
 # 不一起搬的话：检索正常，但「文档预览」与文档里的图片 404（source_location 指向 S3 key）。
 STORAGE_BUCKETS = ["customer-platform-kb", "customer-platform-assets"]
+
+# 历史记录（不随语料走，按需用 --history 单独导出）。服务器导入时按两类处理，见 deploy-upgrade.sh 的 --history：
+#   merge   合并：服务器上已有的记录保留，自增编号整体后移，和本地导入的合并
+#   replace 替换：以本地为准整体替换——同一个 prompt key 两边各有一行，合并会撞唯一键
+HISTORY_MERGE_TABLES = ["sa_conversation", "sa_message", "sa_agent_trace",
+                        "sa_agent_task", "sa_agent_finding", "sa_agent_session",
+                        "sa_eval_run", "sa_eval_metric", "sa_eval_item_trace"]
+HISTORY_REPLACE_TABLES = ["sa_prompt", "sa_prompt_version"]
 
 # 生成结构对齐脚本时排除的表：框架自管 / 本地备份 / 运行时由代码建
 SCHEMA_EXCLUDE = ("spring_ai_chat_memory", "spring_ai_store_vector", "bak_dup_cleanup_document",
@@ -82,6 +94,12 @@ class Db:
         return r[0][0] if r and r[0] else ""
 
 
+def write_lines_lf(path: Path, lines: list[str]) -> None:
+    """按 LF 写文本文件：清单会上传到 Linux 服务器、由 shell 脚本逐行读，Windows 文本模式默认会写成 CRLF。"""
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
 def check_corpus(db: Db) -> list[str]:
     """语料关联完整性自检：任一项不通过都不要往下走（服务器上会表现为搜不到/引用悬空）。"""
     problems = []
@@ -110,6 +128,34 @@ def check_corpus(db: Db) -> list[str]:
         print(f"   !! 集合重名: {[f'{r[0]}×{r[1]}' for r in dup]}")
     else:
         print("   OK 集合无重名")
+    return problems
+
+
+def check_history(db: Db) -> list[str]:
+    """历史记录自检：导入服务器后不能有悬空引用（服务器上没有的会话 / 评测集它引用不上）。"""
+    problems = []
+    checks = [
+        ("消息 → 会话", "SELECT count(*) FROM sa_message m JOIN sa_conversation c ON c.conversation_id = m.conversation_id",
+         "SELECT count(*) FROM sa_message"),
+        ("评测指标 → 评测运行", "SELECT count(*) FROM sa_eval_metric m JOIN sa_eval_run r ON r.id = m.run_id",
+         "SELECT count(*) FROM sa_eval_metric"),
+        ("评测指标 → 评测项", "SELECT count(*) FROM sa_eval_metric m JOIN sa_eval_item i ON i.id = m.item_id",
+         "SELECT count(*) FROM sa_eval_metric"),
+        ("逐题轨迹 → 评测运行", "SELECT count(*) FROM sa_eval_item_trace t JOIN sa_eval_run r ON r.id = t.run_id",
+         "SELECT count(*) FROM sa_eval_item_trace"),
+        ("评测运行 → 评测集", "SELECT count(*) FROM sa_eval_run r JOIN sa_eval_dataset d ON d.id = r.dataset_id",
+         "SELECT count(*) FROM sa_eval_run"),
+        ("诊断发现 → 诊断任务", "SELECT count(*) FROM sa_agent_finding f JOIN sa_agent_task t ON t.task_id = f.task_id",
+         "SELECT count(*) FROM sa_agent_finding"),
+        ("Prompt 版本 → Prompt", "SELECT count(*) FROM sa_prompt_version v JOIN sa_prompt p ON p.id = v.prompt_id",
+         "SELECT count(*) FROM sa_prompt_version"),
+    ]
+    for name, sql_ok, sql_total in checks:
+        ok, total = db.scalar(sql_ok), db.scalar(sql_total)
+        flag = "OK " if ok == total else "!! "
+        if ok != total:
+            problems.append(f"{name}：{ok}/{total} 条能对上")
+        print(f"   {flag}{name}: {ok}/{total}")
     return problems
 
 
@@ -173,11 +219,11 @@ def generate_ensure_schema(db: Db, out_path: Path) -> int:
     return count
 
 
-def export_corpus(db: Db, out_dump: Path) -> None:
-    """容器内 dump → docker cp 取回（避免二进制经 shell 管道被改写）。"""
-    inner = "/tmp/corpus-export.dump"
+def export_tables(db: Db, out_dump: Path, tables: list[str]) -> None:
+    """容器内 dump（只导数据）→ docker cp 取回（避免二进制经 shell 管道被改写）。"""
+    inner = "/tmp/" + out_dump.name
     args = ["pg_dump", "-Fc", "--data-only", "-U", db.user, "-d", db.database]
-    for t in CORPUS_TABLES:
+    for t in tables:
         args += ["-t", t]
     args += ["-f", inner]
     proc = db._docker(*args)
@@ -214,16 +260,19 @@ def main() -> int:
     parser.add_argument("--storage-container", default="rustfs", help="RustFS 容器名")
     parser.add_argument("--skip-corpus", action="store_true", help="只做校验与结构脚本，不导出语料")
     parser.add_argument("--skip-storage", action="store_true", help="不导出对象存储（原始文件/图片）")
+    parser.add_argument("--history", action="store_true",
+                        help="导出历史记录（会话 / 评测 / 诊断 / Prompt 资产），服务器用 deploy-upgrade.sh --history 导入")
     args = parser.parse_args()
 
     db = Db(load_env(), args.container, args.database)
     stamp = datetime.date.today().strftime("%Y%m%d")
     out_dir = REPO_ROOT / "data" / "deploy"
+    total = 6 if args.history else 5
 
-    print("[1/4] 语料关联完整性自检")
+    print(f"[1/{total}] 语料关联完整性自检")
     problems = check_corpus(db)
 
-    print("\n[2/4] 生成结构对齐脚本")
+    print(f"\n[2/{total}] 生成结构对齐脚本")
     n = generate_ensure_schema(db, REPO_ROOT / "scripts" / "ensure-schema.sql")
     print(f"   scripts/ensure-schema.sql：{n} 条幂等 ALTER")
 
@@ -231,29 +280,44 @@ def main() -> int:
     for t in CORPUS_TABLES:
         manifest.append(f"{t}\t{db.scalar(f'SELECT count(*) FROM {t}')}")
     (out_dir).mkdir(parents=True, exist_ok=True)
-    manifest_path = out_dir / f"manifest-{stamp}.txt"
-    manifest_path.write_text("\n".join(manifest) + "\n", encoding="utf-8")
-    print("\n[3/4] 校验清单")
+    write_lines_lf(out_dir / f"manifest-{stamp}.txt", manifest)
+    print(f"\n[3/{total}] 校验清单")
     for line in manifest[2:]:
         table, rows = line.split("\t")
         print(f"   {table:26s} {rows:>7s}")
 
     if args.skip_corpus:
-        print("\n[4/5] 已跳过语料导出（--skip-corpus）")
+        print(f"\n[4/{total}] 已跳过语料导出（--skip-corpus）")
     else:
-        print("\n[4/5] 导出语料（容器内 dump → docker cp）")
+        print(f"\n[4/{total}] 导出语料（容器内 dump → docker cp）")
         dump_path = out_dir / f"corpus-{stamp}.dump"
-        export_corpus(db, dump_path)
+        export_tables(db, dump_path, CORPUS_TABLES)
         print(f"   {dump_path.relative_to(REPO_ROOT)}  {dump_path.stat().st_size / 1048576:.1f} MB")
 
     if args.skip_storage:
-        print("\n[5/5] 已跳过对象存储导出（--skip-storage）")
+        print(f"\n[5/{total}] 已跳过对象存储导出（--skip-storage）")
         print("   [!] 不带原始文件的话：检索正常，但文档预览与文档内图片会 404")
     else:
-        print("\n[5/5] 导出对象存储（原始文档 + 图片资产）")
+        print(f"\n[5/{total}] 导出对象存储（原始文档 + 图片资产）")
         storage_path = out_dir / f"rustfs-{stamp}.tgz"
         export_storage(args.storage_container, storage_path)
         print(f"   {storage_path.relative_to(REPO_ROOT)}  {storage_path.stat().st_size / 1048576:.1f} MB")
+
+    if args.history:
+        print(f"\n[6/{total}] 导出历史记录（会话 / 评测 / 诊断 / Prompt 资产）")
+        problems += check_history(db)
+        history_path = out_dir / f"history-{stamp}.dump"
+        export_tables(db, history_path, HISTORY_MERGE_TABLES + HISTORY_REPLACE_TABLES)
+        history_manifest = [f"# 历史记录校验清单  {stamp}",
+                            "# 服务器导入后 deploy-upgrade.sh --history 按它核对：合并类 = 服务器原有 + 本地，替换类 = 本地"]
+        for mode, tables in (("merge", HISTORY_MERGE_TABLES), ("replace", HISTORY_REPLACE_TABLES)):
+            for t in tables:
+                history_manifest.append(f"{t}\t{mode}\t{db.scalar(f'SELECT count(*) FROM {t}')}")
+        write_lines_lf(out_dir / f"history-{stamp}.manifest.txt", history_manifest)
+        print(f"   {history_path.relative_to(REPO_ROOT)}  {history_path.stat().st_size / 1048576:.1f} MB")
+        for line in history_manifest[2:]:
+            table, mode, rows = line.split("\t")
+            print(f"   {table:26s} {mode:8s} {rows:>7s}")
 
     if problems:
         print("\n[!] 自检发现的问题（先处理再部署）：")

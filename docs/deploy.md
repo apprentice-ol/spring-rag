@@ -291,15 +291,16 @@ bash scripts/build-local.sh
 python scripts/deploy-prepare.py
 ```
 
-`deploy-prepare.py` 做五件事，任何一项不通过都会**报错退出**（别硬上）：
+`deploy-prepare.py` 做五件事，任何一项不通过都会**报错退出**（别硬上）；加 `--history` 再多做一件：
 
 1. **语料关联自检**：父块→文档、子块→文档、评测期望文档→文档，三条 join 必须 100% 对上
 2. **集合重名检查**：重名会让服务器启动时唯一索引创建失败（`init.sql` 的 `CREATE UNIQUE INDEX` 建在已存在的表上）
 3. **生成 `scripts/ensure-schema.sql`**：按现状库给每张 `sa_*` 表生成幂等 `ALTER … ADD COLUMN IF NOT EXISTS`，专治「旧库缺列」。每张表的语句包在一段 DO 块里，表还不存在（新表要等应用启动时 `init.sql` 建）就跳过，不会让整份脚本中断；条数随库里列数变化，以脚本输出为准
 4. **导出 `data/deploy/corpus-<日期>.dump`** + `manifest-<日期>.txt`（行数清单）
 5. **导出 `data/deploy/rustfs-<日期>.tgz`**（对象存储两个 bucket；`--skip-storage` 可跳过）
+6. **（`--history`）导出历史记录**：先做历史记录自检（消息→会话、评测指标→运行 / 评测项、逐题轨迹→运行、诊断发现→任务、Prompt 版本→Prompt 都要 100% 对上），再产出 `history-<日期>.dump` 和 `history-<日期>.manifest.txt`（见下文「方案 A2」）
 
-想跳过语料只更新结构：`python scripts/deploy-prepare.py --skip-corpus`。
+想跳过语料只更新结构：`python scripts/deploy-prepare.py --skip-corpus`。只导历史记录：`python scripts/deploy-prepare.py --skip-corpus --skip-storage --history`。
 
 ## 2. 上传
 
@@ -313,6 +314,9 @@ scp scripts/ensure-schema.sql scripts/deploy-upgrade.sh root@<SERVER_IP>:/srv/ww
 
 # 语料 + 对象存储（选方案 A 时）
 scp data/deploy/corpus-<日期>.dump data/deploy/rustfs-<日期>.tgz     root@<SERVER_IP>:/srv/www/springai-rag/data/deploy/
+
+# 历史记录（选方案 A2 时）：包和同名清单要一起传
+scp data/deploy/history-<日期>.dump data/deploy/history-<日期>.manifest.txt   root@<SERVER_IP>:/srv/www/springai-rag/data/deploy/
 ```
 
 > 服务器端 compose / SQL / scripts 都来自 git clone，`git pull` 亦可（见 deploy.md 第三节）。
@@ -330,19 +334,22 @@ bash scripts/deploy-upgrade.sh   --corpus  data/deploy/corpus-<日期>.dump   --
 
 # 方案 C（只更新应用，不动语料）
 bash scripts/deploy-upgrade.sh
+
+# 方案 A2（导入历史记录：会话 / 评测运行 / 诊断 / Prompt 资产，可与 --corpus 同用）
+bash scripts/deploy-upgrade.sh --history data/deploy/history-<日期>.dump
 ```
 
-脚本八步（每步都有输出，出错即停）：
+**脚本八步（每步都有输出，出错即停）**——其中第 4 步在传了 `--history` 时多一段历史记录导入：
 
 | 步 | 做什么 | 说明 |
 |---|---|---|
 | 1 | **全库备份** | 落到 `data/backup/pre-upgrade-<时间戳>.dump`，回滚用 |
 | 2 | 预检集合重名 | 有重名 → 直接退出并给出待处理清单 |
 | 3 | 结构对齐 | 应用 `ensure-schema.sql`（幂等） |
-| 4 | 导入语料（可选） | TRUNCATE 6 表 → `pg_restore --data-only` → **重置自增序列** |
+| 4 | 导入语料 / 历史记录（可选） | `--corpus`：TRUNCATE 6 表 → `pg_restore --data-only` → **重置自增序列**。`--history`：见下文「方案 A2」 |
 | 5 | 导入对象存储（可选） | 解包 `rustfs-*.tgz` 到 `rag-rustfs:/data`（覆盖式，保留服务器原有文件）；临时包以 root 身份清理（容器内是非 root 用户，删不掉 `docker cp` 写入的文件），删不掉也不算失败 |
 | 6 | 清缓存 | `sa_cache_answer` + Redis `docver*`（语料换了，旧答案必须失效） |
-| 7 | 重建重启 app | `docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --build app` |
+| 7 | 重建重启 app | `docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --build app`；导入过语料或历史记录时加 `--force-recreate`（镜像没变的话 `up` 不会动正在跑的容器，应用就不会重新读库） |
 | 8 | 校验 | health + 行数 + 检索冒烟 |
 
 **第 4 步的两个关键点**（都是踩过的坑）：
@@ -350,6 +357,13 @@ bash scripts/deploy-upgrade.sh
 - **`--purge-eval-history`**：换了 `sa_eval_item` 后，旧运行记录的 `item_id` 会对不上（逐题明细错位）。
 
 **脚本中途停了怎么续**：先看停在哪一步。第 4 步已经打印「恢复数据」并且行数和 `manifest` 一致时，不要再带 `--corpus` 重跑（会再清空重导一遍），直接 `bash scripts/deploy-upgrade.sh`（不带参数）续跑后面的清缓存、重启、校验；最后一步的检索冒烟在开了鉴权的服务器上拿不到 `citations`（未登录的请求被拒），以登录后的实际提问为准。
+
+**方案 A2 · 历史记录**（`--history`，把本地的历史记录搬到服务器；2026-12-05 首次使用）：
+- **搬什么**：会话、消息、Agent 轨迹；评测运行、逐题指标、逐题轨迹；诊断任务 / 发现 / 会话；Prompt 资产与版本。Bad Case 归集的数据在评测项和消息里，随语料和这里一起过去。**不搬**：账号、角色、权限（服务器自己的），诊断引擎的运行时状态（`ops_*`）、对话记忆（`spring_ai_chat_memory`）、缓存；老记录在 OpenObserve 里的链路和日志也不搬（它们不在数据库里），所以老会话的「查看轨迹」有步骤数据，但跳到 OpenObserve 查不到当时的链路。
+- **两类处理**：会话 / 评测 / 诊断这 9 张表是**合并**——服务器上已有的记录保留，自增编号整体后移 1000 万，给本地导入的记录让位（会话之间靠 UUID 关联，消息和评测靠编号关联的列一并后移）；Prompt 资产与版本这 2 张表是**替换**——同一个 key 两边各有一行，合并会撞唯一键，以本地为准。
+- **安全性**：导入前先把包还原成 SQL 文本并核对表数，包不完整就不动库；平移、清空、导入在同一个事务里，任何一步出错整体回滚；导入前有全库备份；结束后逐表核对行数（合并类 = 服务器原有 + 本地，替换类 = 本地）。改过这段逻辑后，先在本地库的一个临时 schema 里模拟「服务器上已有少量记录、编号与本地冲突」的情况彩排一遍，再上服务器。
+- **归属**：搬过去的会话 `owner_user_id` 是本地的 `local-admin`，服务器上只有持 `chat:conversation:list-all` 的账号（管理员）看得到、能继续聊；普通用户账号看不到。导入会让 Prompt 资产的版本历史和当前版本与本地一致，但不改变运行时用的 prompt（没绑定能力包时两边都读代码里的内容）。
+- **只能导一次**：历史记录导入对一台服务器做一次。再导同一批表会撞主键并整体回滚（数据不变，脚本会提示原因）。本地后来新增的评测记录要再同步到服务器，目前没有增量同步的办法。
   要保留历史运行就接受错位，不要就加这个参数一起清空
 
 ## 4. 验证清单

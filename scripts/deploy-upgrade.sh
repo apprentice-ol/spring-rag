@@ -6,6 +6,7 @@
 #   bash scripts/deploy-upgrade.sh                              # 只对齐结构 + 清缓存 + 重启（不换语料）
 #   bash scripts/deploy-upgrade.sh --corpus /path/corpus-<日期>.dump --storage /path/rustfs-<日期>.tgz
 #   bash scripts/deploy-upgrade.sh --corpus /path/corpus-<日期>.dump --purge-eval-history
+#   bash scripts/deploy-upgrade.sh --history /path/history-<日期>.dump     # 导入历史记录（会话 / 评测 / 诊断 / Prompt 资产）
 #
 # 场景 B · 全量换库（--full-restore）——清空全库再导入，本地与服务器完全一致：
 #   bash scripts/deploy-upgrade.sh --full-restore --dump /path/fulldb-<日期>.dump \
@@ -17,6 +18,10 @@
 #                           不带的话：检索正常，但文档预览与文档内图片 404
 #   --purge-eval-history    随语料一起清空 sa_eval_run/metric/item_trace
 #                           （换了 sa_eval_item 后，旧运行的 item_id 会对不上，逐题明细错位）
+#   --history <file>        历史记录包（本地 deploy-prepare.py --history 产出的 history-<日期>.dump）：
+#                           会话 / 消息 / 轨迹、评测运行 / 指标 / 逐题轨迹、诊断任务 / 发现 / 会话
+#                           与服务器上已有的记录**合并**（服务器原有记录保留，自增编号整体后移）；
+#                           Prompt 资产与版本以本地为准**替换**。可与 --corpus 同用。
 #   --full-restore          场景 B：清空全库再导入 --dump（危险操作，须显式指定才启用）
 #   --dump <file>           全量数据包（fulldb-*.dump；仅 --full-restore 用）
 #   --manifest <file>       行数对照清单（manifest-full-*.txt；校验段逐表核对）
@@ -45,6 +50,11 @@ BACKUP_DIR="$PROJECT_DIR/data/backup"
 
 CORPUS=""
 STORAGE=""
+HISTORY=""
+HIST_BEFORE=""
+# 历史记录合并时，服务器原有记录的自增编号整体后移的量：要大于本地这些表可能达到的最大编号
+# （会话几百、逐题指标几万；一千万留足了余量，撞上主键会让导入事务整体回滚，不会写坏数据）
+HISTORY_ID_OFFSET=10000000
 FULL=0
 DUMP=""
 MANIFEST=""
@@ -57,6 +67,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --corpus) CORPUS="$2"; shift 2 ;;
     --storage) STORAGE="$2"; shift 2 ;;
+    --history) HISTORY="$2"; shift 2 ;;
     --purge-eval-history) PURGE_EVAL=1; shift ;;
     --full-restore) FULL=1; shift ;;
     --dump) DUMP="$2"; shift 2 ;;
@@ -72,6 +83,7 @@ done
 if [[ "$FULL" == "1" ]]; then
   [[ -n "$DUMP" ]] || { echo "--full-restore 必须配 --dump <fulldb-*.dump>"; exit 1; }
   [[ -z "$CORPUS" ]] || { echo "--corpus 不能与 --full-restore 同用（全量换库已含全部数据）"; exit 1; }
+  [[ -z "$HISTORY" ]] || { echo "--history 不能与 --full-restore 同用（全量换库已含全部数据）"; exit 1; }
   [[ -f "$DUMP" ]] || { echo "找不到全量数据包: $DUMP"; exit 1; }
   if [[ "$PURGE_EVAL" == "1" ]]; then
     echo "  [!] --purge-eval-history 在全量模式下无意义（全库已清空），已忽略"
@@ -79,11 +91,16 @@ if [[ "$FULL" == "1" ]]; then
 else
   [[ -z "$DUMP" && -z "$MANIFEST" ]] || { echo "--dump / --manifest 仅用于 --full-restore 模式"; exit 1; }
   if [[ -n "$CORPUS" && ! -f "$CORPUS" ]]; then echo "找不到语料 dump: $CORPUS"; exit 1; fi
+  if [[ -n "$HISTORY" && ! -f "$HISTORY" ]]; then echo "找不到历史记录包: $HISTORY"; exit 1; fi
 fi
+# 历史记录包的行数清单与包同名（history-<日期>.manifest.txt，本地 deploy-prepare.py --history 一起产出）
+HISTORY_MANIFEST="${HISTORY%.dump}.manifest.txt"
 
 cd "$PROJECT_DIR"
 psql_do() { docker exec -i "$PG_CONTAINER" psql -U "$DB_USER" -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
-q() { docker exec -i "$PG_CONTAINER" psql -U "$DB_USER" -d "$DB" -t -A -c "$1"; }
+# -c 查询不需要标准输入，所以不带 -i：带了的话，在 `while read … done < 清单` 循环里调用它会把循环剩下的输入吃掉，
+# 循环只跑第一行（2026-12-05 实测：行数核对只核了第一张表）
+q() { docker exec "$PG_CONTAINER" psql -U "$DB_USER" -d "$DB" -t -A -c "$1"; }
 STEP=0
 step() { STEP=$((STEP + 1)); echo "=== [$STEP] $* ==="; }
 
@@ -93,6 +110,7 @@ echo " 模式  ：$MODE_LABEL"
 echo " 目标库：$DB @ $PG_CONTAINER"
 if [[ "$FULL" == "1" ]]; then echo " 数据包：$DUMP"; fi
 if [[ -n "$CORPUS" ]]; then echo " 语料包：$CORPUS"; fi
+if [[ -n "$HISTORY" ]]; then echo " 历史包：$HISTORY"; fi
 echo "=============================================="
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -109,8 +127,19 @@ if [[ "$DRY_RUN" == "1" ]]; then
     STEPS_MSG="备份 → 重名预检 → 结构对齐（${ALTER_CNT} 条幂等 ALTER）"
     if [[ -n "$CORPUS" ]]; then STEPS_MSG="$STEPS_MSG → 语料导入（6 表整体替换）"; fi
     if [[ -n "$STORAGE" ]]; then STEPS_MSG="$STEPS_MSG → 对象存储导入"; fi
+    if [[ -n "$HISTORY" ]]; then STEPS_MSG="$STEPS_MSG → 历史记录导入（会话 / 评测 / 诊断与服务器合并，Prompt 资产替换）"; fi
     STEPS_MSG="$STEPS_MSG → 清缓存 → 重启 → 校验"
     echo "  将执行：$STEPS_MSG"
+    if [[ -n "$HISTORY" ]]; then
+      if [[ -f "$HISTORY_MANIFEST" ]]; then
+        echo "  历史记录包清单（表 / 处理方式 / 本地行数）："
+        grep -a -v -E '^#|^$' "$HISTORY_MANIFEST" | awk -F'\t' '{printf "    %-26s %-8s %7s\n", $1, $2, $3}'
+      else
+        echo "  [!] 没找到清单 $HISTORY_MANIFEST：导入后不做行数核对"
+      fi
+      echo "  服务器上现有、导入后保留的记录：会话 $(q "SELECT count(*) FROM sa_conversation;") / 消息 $(q "SELECT count(*) FROM sa_message;") / 评测运行 $(q "SELECT count(*) FROM sa_eval_run;")（自增编号后移 $HISTORY_ID_OFFSET）"
+      echo "  服务器上会被本地替换的：Prompt $(q "SELECT count(*) FROM sa_prompt;") 个 / 版本 $(q "SELECT count(*) FROM sa_prompt_version;") 个"
+    fi
     DUP=$(q "SELECT lower(name) FROM sa_doc_collection WHERE deleted = 0 GROUP BY lower(name) HAVING count(*) > 1;")
     if [[ -n "$DUP" ]]; then
       echo "  [!] 发现重名集合（正式执行会被拦下，请先改名或逻辑删除）："
@@ -230,7 +259,66 @@ else
   echo "  跳过（未传 --corpus；本模式数据保持不动）"
 fi
 
-if [[ "$FULL" == "1" || -n "$CORPUS" ]]; then
+step "导入历史记录（会话 / 评测 / 诊断 / Prompt 资产）"
+if [[ -z "$HISTORY" ]]; then
+  echo "  跳过（未传 --history）"
+else
+  # 导入前各表行数，校验段用来核对：合并类 = 原有 + 本地，替换类 = 本地
+  HIST_BEFORE=$(mktemp)
+  if [[ -f "$HISTORY_MANIFEST" ]]; then
+    while IFS=$'\t' read -r table mode expect; do
+      [[ "$table" == \#* || -z "$table" ]] && continue
+      echo "$table $mode $expect $(q "SELECT count(*) FROM $table;")" >> "$HIST_BEFORE"
+    done < "$HISTORY_MANIFEST"
+  fi
+  docker cp "$HISTORY" "$PG_CONTAINER:/tmp/history-import.dump"
+  # 先把包还原成 SQL 文本，顺便确认包没坏（-f 输出到文件，不连库）：坏包在这一步就退出，库还没动
+  docker exec "$PG_CONTAINER" pg_restore --data-only --no-owner -f /tmp/history-import.sql /tmp/history-import.dump
+  # 包里每张表一条 COPY：条数对不上说明包不完整，同样不动库（否则事务里只剩平移和清空，会白白清掉 Prompt）
+  HISTORY_COPIES=$(docker exec "$PG_CONTAINER" sh -c "grep -c '^COPY ' /tmp/history-import.sql || true")
+  if [[ -f "$HISTORY_MANIFEST" ]]; then
+    HISTORY_TABLES=$(grep -a -v -E '^#|^$' "$HISTORY_MANIFEST" | wc -l)
+  else
+    HISTORY_TABLES=1
+  fi
+  if [[ "$HISTORY_COPIES" != "$HISTORY_TABLES" ]]; then
+    echo "  [!] 历史记录包不完整：应有 $HISTORY_TABLES 张表的数据，包里只有 $HISTORY_COPIES 条——不导入"
+    exit 1
+  fi
+  echo "  -- 服务器原有的会话 / 消息 / 轨迹 / 评测 / 诊断记录保留，自增编号后移 $HISTORY_ID_OFFSET"
+  echo "  -- Prompt 资产与版本以本地为准替换"
+  # 平移、清空、导入放在同一个事务里：任何一步出错整体回滚，服务器停在导入前的状态。
+  # 等锁最多 60 秒：拿不到锁就放弃并回滚，免得排队等锁的语句把应用后续的查询一起堵住
+  # （包的开头会把 lock_timeout 重设为 0，这里把那几行 SET 滤掉）
+  {
+    echo "BEGIN;"
+    echo "SET LOCAL lock_timeout = '60s';"
+    cat <<SQL
+UPDATE sa_agent_trace     SET message_id = message_id + $HISTORY_ID_OFFSET WHERE message_id IN (SELECT id FROM sa_message);
+UPDATE sa_message         SET id = id + $HISTORY_ID_OFFSET;
+UPDATE sa_agent_trace     SET id = id + $HISTORY_ID_OFFSET;
+UPDATE sa_conversation    SET id = id + $HISTORY_ID_OFFSET;
+UPDATE sa_agent_session   SET id = id + $HISTORY_ID_OFFSET;
+UPDATE sa_eval_metric     SET run_id = run_id + $HISTORY_ID_OFFSET WHERE run_id IN (SELECT id FROM sa_eval_run);
+UPDATE sa_eval_item_trace SET run_id = run_id + $HISTORY_ID_OFFSET WHERE run_id IN (SELECT id FROM sa_eval_run);
+UPDATE sa_eval_run        SET id = id + $HISTORY_ID_OFFSET;
+UPDATE sa_eval_metric     SET id = id + $HISTORY_ID_OFFSET;
+UPDATE sa_eval_item_trace SET id = id + $HISTORY_ID_OFFSET;
+TRUNCATE sa_prompt, sa_prompt_version CASCADE;
+SQL
+    docker exec "$PG_CONTAINER" cat /tmp/history-import.sql \
+      | sed -E "/^SET (statement_timeout|lock_timeout|idle_in_transaction_session_timeout) = 0;$/d"
+    echo "COMMIT;"
+  } | psql_do -q || {
+    echo "  [!] 导入失败，已整体回滚（服务器停在导入前）。"
+    echo "      如果报的是 duplicate key：这台服务器已经导入过历史记录，同一批表不能重复导入。"
+    exit 1
+  }
+  docker exec "$PG_CONTAINER" rm -f /tmp/history-import.dump /tmp/history-import.sql
+  echo "  已导入"
+fi
+
+if [[ "$FULL" == "1" || -n "$CORPUS" || -n "$HISTORY" ]]; then
   step "重置自增序列（--data-only 不搬序列，不重置下次入库会主键冲突）"
   psql_do -q <<'SQL'
 DO $$
@@ -289,7 +377,10 @@ fi
 
 step "重建并重启 app"
 # --project-directory 固定项目目录=项目根：compose 文件在 docker/ 子目录，不携带会把项目名变 "docker"（数据卷名漂移）
-docker compose --project-directory "$PROJECT_DIR" -f "$COMPOSE_FILE" up -d --build app
+# 导入过数据时强制重建容器：镜像没变的话 up 不会动正在跑的容器，应用就不会重新读库（2026-12-05 实测）
+RECREATE_OPT=""
+if [[ "$FULL" == "1" || -n "$CORPUS" || -n "$HISTORY" ]]; then RECREATE_OPT="--force-recreate"; fi
+docker compose --project-directory "$PROJECT_DIR" -f "$COMPOSE_FILE" up -d --build ${RECREATE_OPT} app
 echo "  等待健康检查…"
 for _ in $(seq 1 40); do
   if curl -sf -m 3 http://localhost:9081/api/rag/ping/health >/dev/null 2>&1; then
@@ -314,6 +405,23 @@ if [[ -n "$MANIFEST" && -f "$MANIFEST" ]]; then
     fi
   done < "$MANIFEST"
   if [[ "$FAIL" == "0" ]]; then echo "  全部一致"; else echo "  有不一致项，见上"; fi
+fi
+if [[ -n "$HISTORY" && -s "$HIST_BEFORE" ]]; then
+  echo "  历史记录行数对照（合并类 = 服务器原有 + 本地，替换类 = 本地；不一致会标 !!）："
+  HIST_FAIL=0
+  while read -r table mode expect before; do
+    actual=$(q "SELECT count(*) FROM $table;" 2>/dev/null || echo ERR)
+    want=$expect
+    if [[ "$mode" == "merge" ]]; then want=$((before + expect)); fi
+    if [[ "$actual" == "$want" ]]; then
+      printf "    OK  %-26s %-8s %s\n" "$table" "$mode" "$actual"
+    else
+      printf "    !!  %-26s %-8s 应为=%s 实际=%s（原有 %s + 本地 %s）\n" "$table" "$mode" "$want" "$actual" "$before" "$expect"
+      HIST_FAIL=1
+    fi
+  done < "$HIST_BEFORE"
+  if [[ "$HIST_FAIL" == "0" ]]; then echo "  历史记录全部一致"; else echo "  历史记录有不一致项，见上"; fi
+  rm -f "$HIST_BEFORE"
 fi
 if ! q "SELECT '文档=' || (SELECT count(*) FROM sa_document) ||
               ' 父块=' || (SELECT count(*) FROM sa_chunk_parent) ||
