@@ -172,6 +172,46 @@ services:
     restart: unless-stopped
     mem_limit: 1200m   # 防堆外/元空间失控拖垮 4G 全机（JVM 参数 + 余量；超限由 restart 拉起）
 
+  # 系统指标采集器（2026-12-06）：主机资源 / Docker 容器 / PostgreSQL / Redis / 服务探测 → OpenObserve（OTLP 指标）。
+  # 只读采集，不改任何被采集的对象。配置在 docker/metrics-collector/otel-collector.yaml；
+  # 对应的「系统状态监控」仪表盘由 scripts/oo_dashboard.py 导入。
+  # 中间件都在本 compose 的网络里，用服务名访问。新增服务只加在这一段：改上面任何服务的定义都会让
+  # `docker compose up` 重建对应容器（数据库、Redis、OpenObserve 重建会影响正在跑的业务）。
+  metrics-collector:
+    image: otel/opentelemetry-collector-contrib:0.126.0
+    container_name: rag-metrics-collector
+    # 镜像默认用非 root 用户运行，连不上 Docker 的 socket（permission denied）；读 Docker stats 需要 root
+    user: "0:0"
+    restart: unless-stopped
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "2"
+    volumes:
+      - ./docker/metrics-collector/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      # 宿主机根目录（只读）：hostmetrics 读它的 /proc、/sys
+      - /:/hostfs:ro
+      # Docker stats 接口：按容器统计 CPU / 内存 / 网络。socket 不能挂成只读（连接它本身需要写权限）
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TZ: Asia/Shanghai
+      # 仪表盘按这个标签区分主机
+      METRICS_HOST_NAME: ${METRICS_HOST_NAME:-server}
+      METRICS_OPENOBSERVE_OTLP_BASE_URL: http://openobserve:5080/api/default   # 不含 /v1/metrics，采集器自己拼
+      OO_USERNAME: ${OO_USERNAME:?请在 .env 配置 OO_USERNAME}
+      OO_PASSWORD: ${OO_PASSWORD:?请在 .env 配置 OO_PASSWORD}
+      METRICS_PG_ENDPOINT: postgres:5432
+      METRICS_PG_USER: ${POSTGRES_USER:-postgres}
+      METRICS_PG_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      METRICS_PG_DATABASE: springai_rag
+      METRICS_REDIS_ENDPOINT: redis:6379
+      # 探活地址：应用健康检查、OpenObserve、对象存储
+      METRICS_PROBE_APP: http://app:9081/api/rag/actuator/health
+      METRICS_PROBE_OPENOBSERVE: http://openobserve:5080/healthz
+      METRICS_PROBE_STORAGE: http://rustfs:9000/health
+
 volumes:
   pg-data:
   redis-data:

@@ -1,8 +1,8 @@
-# customer-platform 编排（仅 app；一切中间件含 otel-collector 均在 docker-infra，跨项目共用）。
+# customer-platform 编排（app + 系统指标采集器；一切中间件含 otel-collector 均在 docker-infra，跨项目共用）。
 #
 # 中间件（2026-11-03 收编）：PG/Redis/MySQL/RustFS/OO/ES/Langfuse/otel-collector 等统一在
 #   D:\03_developtools\21_docker-desktop\docker-infra\（按中间件类型分组，无项目归属）。
-# 本 compose 只剩 app 一个业务服务。
+# 本 compose 只有 app 一个业务服务，外加一个只读的系统指标采集器 metrics-collector（2026-12-06，见文件末尾）。
 #
 # 前置：infra 组已起（postgres/redis/rustfs/openobserve/otel-collector；命令见 docker-infra/README.md）
 # 启动（项目根执行）：docker compose --project-directory . -f docker/docker-compose.yml up -d --build
@@ -81,3 +81,37 @@ services:
       MCP_SERVER_API_KEY_OBSERVABILITY_TOOLS: ${MCP_SERVER_API_KEY_OBSERVABILITY_TOOLS:-false}
     ports: ["9081:9081"]
     restart: unless-stopped
+
+  # 系统指标采集器（2026-12-06）：主机资源 / Docker 容器 / PostgreSQL / Redis / 服务探测 → OpenObserve（OTLP 指标）。
+  # 只读采集，不改任何被采集的对象，也不碰 docker-infra 里共用的 otel-collector（那是另一份配置、只管链路和日志）。
+  # 配置在 docker/metrics-collector/otel-collector.yaml；对应的「系统状态监控」仪表盘由 scripts/oo_dashboard.py 导入。
+  # 中间件都在 infra 组、经宿主端口访问，所以和 app 一样用 host.docker.internal。
+  metrics-collector:
+    image: otel/opentelemetry-collector-contrib:0.126.0
+    container_name: rag-metrics-collector
+    # 镜像默认用非 root 用户运行，连不上 Docker 的 socket（permission denied）；读 Docker stats 需要 root
+    user: "0:0"
+    restart: unless-stopped
+    mem_limit: 192m
+    volumes:
+      - ./docker/metrics-collector/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      # 宿主机根目录（只读）：hostmetrics 读它的 /proc、/sys。Docker Desktop 上读到的是 Docker 那台虚拟机
+      - /:/hostfs:ro
+      # Docker stats 接口：按容器统计 CPU / 内存 / 网络。socket 不能挂成只读（连接它本身需要写权限）
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TZ: Asia/Shanghai
+      # 仪表盘按这个标签区分主机
+      METRICS_HOST_NAME: ${METRICS_HOST_NAME:-dev}
+      METRICS_OPENOBSERVE_OTLP_BASE_URL: http://host.docker.internal:5080/api/default   # 不含 /v1/metrics，采集器自己拼
+      OO_USERNAME: ${OO_USERNAME:-${ZO_ROOT_USER_EMAIL:-}}
+      OO_PASSWORD: ${OO_PASSWORD:-${ZO_ROOT_USER_PASSWORD:-}}
+      METRICS_PG_ENDPOINT: host.docker.internal:5432
+      METRICS_PG_USER: ${POSTGRES_USER:-postgres}
+      METRICS_PG_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      METRICS_PG_DATABASE: springai_rag
+      METRICS_REDIS_ENDPOINT: host.docker.internal:6379
+      # 探活地址：应用健康检查、OpenObserve、对象存储
+      METRICS_PROBE_APP: http://host.docker.internal:9081/api/rag/actuator/health
+      METRICS_PROBE_OPENOBSERVE: http://host.docker.internal:5080/healthz
+      METRICS_PROBE_STORAGE: http://host.docker.internal:9000/health

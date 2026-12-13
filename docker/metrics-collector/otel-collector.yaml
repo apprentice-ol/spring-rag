@@ -1,0 +1,126 @@
+# 系统指标采集器（OTel Collector）：主机资源、Docker 容器、PostgreSQL、Redis、服务探测 → OpenObserve。
+#
+# 只读采集：读宿主机的 /proc、/sys，调 Docker stats 接口，查 PostgreSQL / Redis 的状态命令，探测几个 HTTP 探活地址；
+# 不修改任何被采集的对象，也不碰共用的 otel-collector（那是另一个容器、另一份配置）。
+#
+# 本机和服务器共用这一份文件：会随环境变化的值全部走环境变量，默认值写在各自的 compose 里
+# （本机 docker/docker-compose.yml，服务器 docker/docker-compose.dev.yml）。凭据不写在这里。
+# 镜像版本见 compose（otel/opentelemetry-collector-contrib:0.126.0）：配置项和指标名随版本变过，换版本要重新核对。
+#
+# 对应的仪表盘是 scripts/oo_dashboard.py 里的「系统状态监控」；改了这里的指标名或标签名，要同步改仪表盘的 SQL。
+
+extensions:
+  # OpenObserve 的 OTLP 入口要 Basic Auth，账号密码由 compose 从 .env 注入
+  basicauth/openobserve:
+    client_auth:
+      username: ${env:OO_USERNAME}
+      password: ${env:OO_PASSWORD}
+  health_check:
+
+receivers:
+  # ---- 主机资源：CPU、内存、交换分区、负载、文件系统、磁盘 IO、网络、进程数、运行时长 ----
+  hostmetrics:
+    root_path: /hostfs             # 容器里挂载宿主机根目录（只读）到这里，读到的是宿主机的 /proc、/sys
+    collection_interval: 30s
+    scrapers:
+      # 使用率类指标（0~1）默认不开，逐个打开；默认只有累计时间或各状态的字节数，要自己算
+      cpu:
+        metrics:
+          system.cpu.utilization:
+            enabled: true
+      memory:
+        metrics:
+          system.memory.utilization:
+            enabled: true
+      paging:                       # 交换分区的使用量和换入换出
+      load:
+      filesystem:
+        metrics:
+          system.filesystem.utilization:
+            enabled: true
+      disk:
+      network:
+      # 只要进程数的汇总。按进程采 CPU / 内存会给每个进程各建一条时间序列，小内存的机器上不划算
+      processes:
+      system:                       # 运行时长等
+
+  # ---- Docker 容器：每个容器的 CPU 使用百分比、内存、网络流量 ----
+  docker_stats:
+    endpoint: unix:///var/run/docker.sock
+    collection_interval: 30s
+    # 客户端默认用 Docker 接口 1.25；新版 Docker Desktop 最低只支持 1.40，这里统一提到 1.41（两边的 Docker 都支持）
+    api_version: "1.41"
+    # 取「全部容器」的统计总共只有这么长时间（默认 5 秒）。Docker 每个容器要采样 1 秒左右，同时跑十几个容器时
+    # 5 秒不够用：超时的容器这一轮没有样本，日志里是一串 context canceled（2026-12-05~11 本机实测，平均每 3 分钟丢一轮的一部分）
+    timeout: 20s
+
+  # ---- PostgreSQL：连接数、事务、缓存命中、死锁、数据库大小等（只查系统统计视图）----
+  postgresql:
+    endpoint: ${env:METRICS_PG_ENDPOINT}
+    transport: tcp
+    username: ${env:METRICS_PG_USER}
+    password: ${env:METRICS_PG_PASSWORD}
+    databases:
+      - ${env:METRICS_PG_DATABASE}
+    collection_interval: 30s
+    tls:
+      # 数据库没开 SSL；不写这一项时采集器会要求 SSL，连不上
+      insecure: true
+
+  # ---- Redis：内存、连接数、命中率、过期 / 淘汰的键数等（INFO 命令）----
+  redis:
+    endpoint: ${env:METRICS_REDIS_ENDPOINT}
+    collection_interval: 30s
+
+  # ---- 服务探测：应用、OpenObserve、对象存储各探一个探活地址，结果 1 = 通、0 = 不通 ----
+  httpcheck:
+    targets:
+      - endpoint: ${env:METRICS_PROBE_APP}
+      - endpoint: ${env:METRICS_PROBE_OPENOBSERVE}
+      - endpoint: ${env:METRICS_PROBE_STORAGE}
+    collection_interval: 30s
+
+processors:
+  # 采集器自己的内存上限（Go 的软限制，接近时加快回收）。实测常驻 90 MB 左右；容器的硬上限写在 compose 里（192m），要留出余量
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 128
+  resource:
+    attributes:
+      # 和 OpenObserve 自带的 Host Metrics 仪表盘用的标签同名，它靠这个标签区分主机
+      - key: host_name
+        value: ${env:METRICS_HOST_NAME}
+        action: upsert
+      - key: service.name
+        value: system-metrics
+        action: upsert
+  batch:
+    send_batch_size: 500
+    timeout: 5s
+
+exporters:
+  otlphttp/openobserve:
+    # OTLP 基础地址（到组织为止，不含 /v1/metrics）：采集器会自己拼上信号路径。写成带 /v1/metrics 的会变成两段、404
+    endpoint: ${env:METRICS_OPENOBSERVE_OTLP_BASE_URL}
+    auth:
+      authenticator: basicauth/openobserve
+
+service:
+  extensions: [health_check, basicauth/openobserve]
+  # 拆成三条管线：一个采集器起不来（比如 Docker socket 没权限）时只影响它自己那一路，不拖累其余指标
+  pipelines:
+    metrics/host:
+      receivers: [hostmetrics]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlphttp/openobserve]
+    metrics/container:
+      receivers: [docker_stats]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlphttp/openobserve]
+    metrics/middleware:
+      receivers: [postgresql, redis, httpcheck]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlphttp/openobserve]
+  telemetry:
+    logs:
+      level: info

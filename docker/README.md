@@ -3,7 +3,7 @@
 本机开发、服务器部署、端口、账号、常见运维都从这里查。
 **本地公共中间件已收编 `docker-infra`（2026-11-03）**：PG/Redis/MySQL/RustFS/OO/ES/Langfuse/otel-collector 等
 跨项目共用件统一在 `D:\03_developtools\21_docker-desktop\docker-infra\`（按中间件类型分组，启停命令见其 README）；
-本目录只剩 **app 一个业务服务**与镜像构建源，本地 compose 与 dev 服务器 compose 有意保持独立，公共服务不再重复定义。
+本目录只剩 **app 一个业务服务**、**系统指标采集器 metrics-collector** 与镜像构建源，本地 compose 与 dev 服务器 compose 有意保持独立，公共服务不再重复定义。
 compose 文件统一在 `docker/` 下；**所有命令在项目根执行、必须带 `--project-directory .`**（否则项目名会推断成 `docker`）。
 
 **环境词表（四词制，与 `.claude/pipeline/pipeline.yml` 的 `deploy.targets` 一一对应）**：
@@ -14,8 +14,9 @@ compose 文件统一在 `docker/` 下；**所有命令在项目根执行、必�
 ```
 docker/
 ├── README.md                                # 本文档
-├── docker-compose.yml                       # docker 开发编排（只有 app 一个服务；中间件与 otel-collector 都走 docker-infra 的宿主端口）
-├── docker-compose.dev.yml                   # dev 测试环境编排（服务器，自带中间件定义；无 collector/langfuse，app 直连 OpenObserve）
+├── docker-compose.yml                       # docker 开发编排（app + metrics-collector 两个服务；中间件与 otel-collector 都走 docker-infra 的宿主端口）
+├── docker-compose.dev.yml                   # dev 测试环境编排（服务器，自带中间件定义和 metrics-collector；无 otel-collector/langfuse，app 直连 OpenObserve）
+├── metrics-collector/otel-collector.yaml    # 系统指标采集器配置：主机 / 容器 / PostgreSQL / Redis / 服务探测 → OpenObserve（启动见 docs/deploy.md 6.1）
 ├── app/Dockerfile                           # 应用运行时镜像（build context=项目根，COPY jar + lib/）
 ├── postgres/Dockerfile                      # pg16 + pgvector + pg_search 自定义镜像（BM25 关键词检索）
 │                                            #   ⚠️ 双重角色：dev 服务器构建用 + 本地 infra-postgres 也引用该镜像（勿删）
@@ -52,9 +53,12 @@ docker/
 bash scripts/build-local.sh
 # ④ 起 app（项目根执行；全部依赖经 host.docker.internal 连 infra 宿主端口，前置含 infra otel-collector）
 docker compose --project-directory . -f docker/docker-compose.yml up -d --build
+# ⑤（可选）系统指标采集器：「系统状态监控」仪表盘里主机 / 容器 / PostgreSQL / Redis 面板的数据来源，用 .env 的 OO_USERNAME / OO_PASSWORD
+docker compose --project-directory . -f docker/docker-compose.yml up -d --no-deps metrics-collector
 ```
 
 - 访问 `http://localhost:9081/api/rag/`（前端已打进 jar）；Knife4j：`/api/rag/doc.html`
+- ④ 不写服务名时采集器（⑤）会跟着一起起；只想起 app 就在命令末尾写 `app`
 - Langfuse（可选）：`docker compose -f <docker-infra>/langfuse/docker-compose.yml up -d`
   → `localhost:3000` 首启注册 admin → 项目设置拿 pk/sk → 填 `.env` 的 `LANGFUSE_AUTH`（base64(pk:sk)）
 - 本地 IDEA 裸跑 app：collector 在 `localhost:4318`，根 `.env` 被自动读取（application.yaml `spring.config.import`）
@@ -87,7 +91,7 @@ bash scripts/build-local.sh
 scp platform-bootstrap/target/platform-bootstrap-0.0.1-SNAPSHOT.jar root@<SERVER_IP>:/srv/www/springai-rag/platform-bootstrap/target/
 scp -r platform-bootstrap/target/lib                                root@<SERVER_IP>:/srv/www/springai-rag/platform-bootstrap/target/
 scp .dockerignore root@<SERVER_IP>:/srv/www/springai-rag/
-scp -r docker                              root@<SERVER_IP>:/srv/www/springai-rag/   # 含两个 compose + app/Dockerfile + postgres/ 资产
+scp -r docker                              root@<SERVER_IP>:/srv/www/springai-rag/   # 含两个 compose + app/Dockerfile + postgres/ 资产 + metrics-collector/ 配置
 
 # ③ 服务器 .env（至少必填；账号类留空回退默认值）
 #    SERVER_IP=服务器外网IP
@@ -103,8 +107,10 @@ docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --bu
    → 默认展示 root 账号（`ZO_ROOT_USER_EMAIL/PASSWORD`；如需单独展示账号可在 `.env` 配 `OO_VIEWER_*` 覆盖）。前端「链路追踪」页与对话气泡「链路」按钮用它登录。
    2026-12-04 起账号只经 `GET /observe/credentials` 下发给管理员；普通用户只拿到不含账号的 OpenObserve 链接（`GET /observe/links`），打开后仍需自己登录 OpenObserve。
 2. 安全组放行 9081（app）/ 5080（OO）/ 9000（rustfs，或用 Nginx `/storage/` 反代后不开）。
+3. 系统指标采集器：服务器拉不到采集器镜像，先导入镜像再启动，步骤见 [../docs/deploy.md](../docs/deploy.md) 6.1。
+   没导入之前不要用不带服务名的 `up -d --build`（会因为拉不到采集器镜像而失败），只更新应用时在命令末尾写 `app`。
 
-**升级业务代码**：重新 `scripts/build-local.sh` → scp 新 jar（依赖变了才传 lib/）→ `up -d --build`。
+**升级业务代码**：重新 `scripts/build-local.sh` → scp 新 jar（依赖变了才传 lib/）→ `up -d --build app`。
 dev 环境 app 经 `TELEMETRY_CONFIG=application-telemetry-dev.yaml` 直连 OpenObserve（无 collector/langfuse），无需额外配置。
 
 ## 两个 compose 的差异（改一处记得看另一处）
@@ -113,6 +119,7 @@ dev 环境 app 经 `TELEMETRY_CONFIG=application-telemetry-dev.yaml` 直连 Open
 |---|---|---|
 | 中间件来源 | docker-infra（宿主端口接入，本项目不定义） | compose 自带（服务器自成体系） |
 | otel-collector | ✅ 扇出 OO + Langfuse | ❌ app 直连 OO（`TELEMETRY_CONFIG`） |
+| metrics-collector | ✅ 经 host.docker.internal 连 infra，OO 账号取 .env 的 `OO_USERNAME` / `OO_PASSWORD` | ✅ 连 compose 内的服务名，账号同样是 `OO_USERNAME` / `OO_PASSWORD` |
 | langfuse | 可选另起（docker-infra/langfuse） | 无 |
 | RustFS 公网地址 | `localhost:9000` | `http://${SERVER_IP}/storage`（Nginx 反代） |
 | 端口变量 | 固定 | `RUSTFS_PORT` / `APP_PORT` 可覆盖 |
@@ -130,6 +137,10 @@ docker exec -it rag-postgres psql -U postgres -d springai_rag     # 服务器
 
 # 重启单个服务
 docker compose --project-directory . -f docker/docker-compose.dev.yml restart app
+
+# 系统指标采集器（容器名 rag-metrics-collector）：看是否起来、改了配置后重建（只动它自己）
+docker logs --tail 20 rag-metrics-collector
+docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --no-deps --force-recreate metrics-collector
 ```
 
 **OpenObserve 频繁 OOM（Exit 137）**：4G 无 swap 宿主机 + WAL 重放内存峰值 + 无 restart 策略导致，

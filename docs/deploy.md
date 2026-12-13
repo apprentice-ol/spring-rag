@@ -92,6 +92,8 @@ docker compose --project-directory . -f docker/docker-compose.dev.yml logs -f ap
 
 首次会构建两个镜像（rag-postgres 装.deb 约 1-2 分钟；app 拷 251MB lib），并自动建库建表（`init.sql` 幂等，含 sa_* 业务表与 pgvector 兜底）。
 
+> compose 里还有系统指标采集器 `metrics-collector`，不带服务名的 `up` 会一起起它。它的镜像在服务器上拉不到，**新服务器首次启动前先按 6.1 导入镜像**，否则这一步会因为拉不到镜像而失败；只更新应用时命令末尾写 `app`。
+
 ### 5. Nginx 对外入口（80 端口反代，2026-10-12 重装后重建版）
 
 服务器对外的统一入口是 Nginx 80，两段反代都必须配（配置文件已入库：`docker/nginx/springai-rag.conf`，直接拷贝到 `/etc/nginx/conf.d/` 即可，安装 CentOS 后默认的 `default.conf` 需删除——原生 server 段与 `default_server` 冲突）：
@@ -127,11 +129,41 @@ ssh root@<SERVER_IP> 'rm -f /etc/nginx/conf.d/default.conf && nginx -t && system
 > `OO_VIEWER_*` 设置强密码；**OO 管理员密码在首次初始化后改 .env 不生效**（已写入数据卷），
 > 需登录 OO UI → IAM → 用户 → 修改密码。
 
-### 6.1 导入监控仪表盘（RAG 平台监控）
+### 6.1 启动系统指标采集器（metrics-collector）
 
-「RAG 平台监控」仪表盘不在 compose 里，由 `scripts/oo_dashboard.py` 写进 OpenObserve（按标题认同一个：没有就新建，有就覆盖）。
-四个标签页：**概览**（对话请求量 / 耗时 / 错误 / LLM 费用卡片 + 趋势）、**对话链路**（最近对话、接口与步骤耗时、慢请求、错误链路）、
-**LLM 与检索**（按模型的调用量 / token / 费用、调用明细、检索通道耗时）、**日志**（级别趋势、类别占比、WARN / ERROR 明细）。
+「系统状态监控」仪表盘的数据由 compose 里的采集器服务 `metrics-collector` 提供：主机资源、Docker 容器、PostgreSQL、Redis、服务探测，30 秒采一次，经 OTLP 写进 OpenObserve。应用自身的指标（JVM、连接池、HTTP、日志计数）由应用直接上报，不经过它。采集器只读，和共用的 `otel-collector`（链路、日志）是两个容器。
+
+```bash
+# 服务器：项目根目录执行。只起这一个新容器，--no-deps 不会动 app / 数据库 / Redis / OpenObserve
+docker compose --project-directory . -f docker/docker-compose.dev.yml up -d --no-deps metrics-collector
+docker logs rag-metrics-collector 2>&1 | tail -n 3      # 有 Everything is ready 就是启动成功
+
+# 本机：compose 文件换成 docker/docker-compose.yml
+docker compose -f docker/docker-compose.yml up -d --no-deps metrics-collector
+```
+
+- 账号用 `.env` 里已有的 `OO_USERNAME` / `OO_PASSWORD`。`METRICS_HOST_NAME` 可选，是指标里的 `host_name` 标签，服务器默认 `server`、本机默认 `dev`。
+- **服务器首次启用要先有镜像** `otel/opentelemetry-collector-contrib:0.126.0`。服务器拉不到 Docker Hub，在一台能拉的机器上导出、传上去导入，再执行上面的 `up`：
+
+  ```bash
+  docker pull otel/opentelemetry-collector-contrib:0.126.0
+  docker save -o otel-collector-0.126.0.tar otel/opentelemetry-collector-contrib:0.126.0     # 约 87 MB
+  scp otel-collector-0.126.0.tar root@<SERVER_IP>:/tmp/
+  # 服务器上
+  docker load -i /tmp/otel-collector-0.126.0.tar && rm /tmp/otel-collector-0.126.0.tar
+  ```
+
+  包必须是 `docker save` 导出的格式。纯 OCI 布局的包（没有 `manifest.json`，例如直接从镜像仓库下载后拼出来的）这台服务器的 Docker 导不进去，报 `open …/blobs/json: no such file or directory`。
+- 改了采集器配置 `docker/metrics-collector/otel-collector.yaml`：把上面的命令加上 `--force-recreate` 重跑。
+- 采集器没在跑时，「系统状态监控」里主机 / 容器 / PostgreSQL / Redis 的面板是空的，「应用进程」页不受影响。
+- 采集器以 root 运行（读 Docker 的 socket），内存上限 192m，实测占 90~120 MB。它在容器的网络里，看不到宿主机的 TCP 连接；容器页列出的是宿主机上全部容器，包括别的项目的。
+
+### 6.2 导入监控仪表盘
+
+两个仪表盘都不在 compose 里，由 `scripts/oo_dashboard.py` 写进 OpenObserve（按标题认同一个：没有就新建，有就覆盖）。
+
+- **RAG 平台监控**（默认看最近 24 小时）：**概览**（对话请求量 / 耗时 / 错误 / LLM 费用卡片 + 趋势）、**对话链路**（最近对话、接口与步骤耗时、慢请求、错误链路）、**LLM 与检索**（按模型的调用量 / token / 费用、调用明细、检索通道耗时）、**日志**（级别趋势、类别占比、WARN / ERROR 明细）。数据是 OpenObserve 自己的流（链路流 `default`、日志流 `springai_rag_logs`），全新服务器要等应用跑过对话才有数据。
+- **系统状态监控**（默认看最近 6 小时）：**概览**（主机 CPU / 内存 / 磁盘、应用堆内存和连接池、服务探测等当前值）、**主机资源**、**容器**、**PostgreSQL**、**Redis**、**应用进程**。数据是采集器和应用上报的指标。
 
 在**本地**执行，从本机连服务器的 OpenObserve（5080 端口）：
 
@@ -141,12 +173,12 @@ eval "$(ssh root@<SERVER_IP> 'grep -E "^(OO_USERNAME|OO_PASSWORD)=" /srv/www/spr
 OPENOBSERVE_URL=http://<SERVER_IP>:5080/api/default python scripts/oo_dashboard.py --apply --check
 ```
 
-- `--check` 逐个面板跑一遍 SQL：能跑通、结果里有面板用到的列才算过（当前时间范围内没数据不算错）。
-- 换环境只要换 `OPENOBSERVE_URL` 和账号；都不传就是本地（`.env` 的 `OPENOBSERVE_URL`，默认 `http://localhost:5080/api/default`）。
-- 数据只来自 OpenObserve 自己的流（链路流 `default`、日志流 `springai_rag_logs`）：全新服务器要等应用跑过对话才有数据，
-  打开时默认看最近 24 小时。
-- 仪表盘格式跟着 OpenObserve 的版本走（v8：分标签页）。这份定义是对着服务器上的 v1.2.0 写并逐页验证过的；
-  本地是 v1.1.2（compose 写的 `latest`，两边拉取时间不同），往本地导入前先确认页面上没有显示异常。
+- `--check` 逐个面板跑一遍 SQL：能跑通、结果里有面板用到的列才算过（当前时间范围内没数据不算错）。它只说明查询可用，数值是否合理要对着 `docker stats`、`free -m` 抽查。
+- `--only 系统` 只处理标题里带这个词的仪表盘；`--hours 6` 指定核对时查最近几小时（默认 24）。
+- 导入是整份覆盖。在 OpenObserve 页面上手动改过的面板，下次导入会被改回脚本里的定义；要调整面板就改 `scripts/oo_dashboard.py` 再导入。
+- 换环境只要换 `OPENOBSERVE_URL` 和账号；都不传就是本地（`.env` 的 `OPENOBSERVE_URL`，默认 `http://127.0.0.1:5080/api/default`，不要写 `localhost`：本机会先走 IPv6，每个请求要等 21 秒）。
+- 仪表盘格式跟着 OpenObserve 的版本走（v8：分标签页）。这份定义在服务器的 v1.2.0 和本地的 v1.1.2 上都逐面板验证过（compose 写的是 `latest`，两边拉取时间不同），SQL 用的是两个版本都支持的写法。
+- 本机是 Docker Desktop 时，「系统状态监控」里的主机指标读到的是 Docker 那台虚拟机，不是 Windows 本身。
 
 ### 7. 部署验证清单
 

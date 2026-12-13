@@ -24,6 +24,6 @@
 | `check-secrets.sh` | pre-commit 钩子：拦截敏感信息提交（`git config core.hooksPath .githooks` 启用） |
 | `seed-oo-log.sh` | 往 OpenObserve 灌一条业务异常日志，验收 ops 诊断的日志反查链路 |
 | `oo_trace_query.py` | 按 traceId 查 OpenObserve 的 trace（诊断辅助；凭据走 .env 的 `OO_AUTH`） |
-| `oo_dashboard.py` | OpenObserve「RAG 平台监控」仪表盘：定义 → 导入（按标题新建 / 覆盖）→ 逐面板核对查询；凭据走 .env 的 `OO_USERNAME` / `OO_PASSWORD` |
+| `oo_dashboard.py` | OpenObserve 的两个仪表盘：「RAG 平台监控」（链路、日志）和「系统状态监控」（主机、容器、PostgreSQL、Redis、应用进程）：定义 → 导入（按标题新建 / 覆盖）→ 逐面板核对查询；`--only` 只处理其中一个。凭据走 .env 的 `OO_USERNAME` / `OO_PASSWORD`，默认连本机 `127.0.0.1:5080` |
 | `import-eval-history.py` | 从 docs/snapshots CSV 回填评测**运行级**历史（幂等；与快照数据配套保留） |
 | `rebuild-eval-badcases.py` | 从 OO 日志重建历史评测逐题检索证据、捞 badcase |
